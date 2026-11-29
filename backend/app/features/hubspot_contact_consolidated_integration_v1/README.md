@@ -20,7 +20,8 @@ The v1 Company mapper creates batch upsert inputs keyed by
 `maconomy_customer_number`. It retains the Specification 1 description lookup,
 but the HubSpot `industry` mapping currently resolves to `None` until verified
 option values are supplied. Unmapped `industry` is omitted from the upsert
-payload. The mapper sends the Specification 6 description directly as
+payload. The standard `industry` property is separate from `custom_thf_industry`,
+which the text20 phase below fills. The mapper sends the Specification 6 description directly as
 `line_of_business` when one is available. The HubSpot service sends batches of
 100 using the configured service key, retries HTTP 429 up to three attempts, and
 returns only confirmed Company IDs. The bulk response includes the selected
@@ -96,6 +97,23 @@ by `maconomy_customer_number` and updates each matching Contact and the Company:
 `specification4name`. The Company upsert no longer maps Customer card
 `theaccountmanagername` to `cse`. A manual Company retry runs the same enrichment
 for that Customer's jobs only.
+
+A second job phase fills three custom Company properties from the engagement
+field `text20` (comma-separated). It covers Customers selected by the Company
+flow (created or updated) and parent Companies recovered during the run. A job
+change alone does not trigger it. For each Customer it reads all past and current
+engagements (open and closed, no date limit, templates excluded), with or without
+CSE/market, and compares whole values case-insensitively:
+
+- `client_social_invite`: `Tax Event` when present
+- `invite_to_finrep`: `FINREP Conference` when present
+- `custom_thf_industry` (text): those of `Tax`, `Audit-Insurance`, `Audit-NFP`
+  and `CAS` that are present, joined by commas
+
+Absent values are sent as empty strings to clear HubSpot. Nothing is sent if the
+job read fails or a record lacks `text20`. This update is separate from
+CSE/market, and Contacts do not receive these properties. All three must exist
+in HubSpot.
 
 The monitoring details show selected job and Customer numbers, the job creation
 date, Company and Contact update counts, safe HubSpot IDs, and coded errors.

@@ -68,3 +68,9 @@ JOB_CSE_MARKET_FIELDS = [
     "changeddate",
     "createddate",
 ]
+
+JOB_TEXT20_FIELDS = [
+    "jobnumber",
+    "customernumber",
+    "text20",
+]

@@ -147,7 +147,14 @@ def _safe_job_details(raw: dict[str, Any]) -> dict[str, Any]:
         for item in raw.get("errors", [])
         if isinstance(item, dict)
     ]
+    text20 = raw.get("text20") or {}
     return {
+        "text20": {
+            key: max(0, int(text20.get(key) or 0))
+            for key in (
+                "customers_considered", "companies_updated", "companies_skipped"
+            )
+        },
         "jobs_discovered": max(0, int(raw.get("jobs_discovered") or 0)),
         "groups_considered": max(0, int(raw.get("groups_considered") or 0)),
         "groups_skipped": skipped,
@@ -353,6 +360,10 @@ def _run_details(result: dict[str, Any]) -> dict[str, Any]:
         "job_contacts_updated": sum(
             item["contacts_updated"] for item in job_details["selected_jobs"]
         ),
+        **{
+            f"text20_{key}": value
+            for key, value in job_details["text20"].items()
+        },
     }
     counts["failed"] += len(job_details["errors"])
     return {

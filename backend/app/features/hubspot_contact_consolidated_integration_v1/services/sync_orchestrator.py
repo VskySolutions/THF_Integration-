@@ -235,6 +235,11 @@ class ConsolidatedSyncService:
                     if str(customer.get("customernumber") or "").strip()
                 },
                 include_recent_jobs=True,
+                text20_extra_customers=set(
+                    contact_sync_result["associations"][
+                        "parent_company_recovery"
+                    ]["confirmed_ids"]
+                ),
             )
 
         errors_by_source = {

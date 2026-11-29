@@ -1,10 +1,11 @@
-"""Read eligible Maconomy jobs for the CSE and market extension phase."""
+"""Read eligible Maconomy jobs for the job enrichment phases."""
 
 from datetime import date, timedelta
 from typing import Any
 
 from app.features.hubspot_contact_consolidated_integration_v1.constants import (
     JOB_CSE_MARKET_FIELDS,
+    JOB_TEXT20_FIELDS,
     SYNC_WINDOW_DAYS,
 )
 from app.features.hubspot_contact_consolidated_integration_v1.exceptions import (
@@ -42,6 +43,28 @@ class MaconomyJobService:
     async def jobs_for_customers(
         self, customer_numbers: set[str]
     ) -> list[dict[str, Any]]:
+        return await self._read_for_customers(
+            customer_numbers, ELIGIBLE_JOBS, "customer_job_lookup"
+        )
+
+    async def all_jobs_for_customers(
+        self, customer_numbers: set[str]
+    ) -> list[dict[str, Any]]:
+        """Read past (closed) and current engagements, regardless of date."""
+        return await self._read_for_customers(
+            customer_numbers,
+            "template=false",
+            "job_text20_lookup",
+            JOB_TEXT20_FIELDS,
+        )
+
+    async def _read_for_customers(
+        self,
+        customer_numbers: set[str],
+        base_restriction: str,
+        stage: str,
+        fields: list[str] = JOB_CSE_MARKET_FIELDS,
+    ) -> list[dict[str, Any]]:
         jobs: list[dict[str, Any]] = []
         numbers = sorted(number for number in customer_numbers if number)
         for offset in range(0, len(numbers), 25):
@@ -51,12 +74,18 @@ class MaconomyJobService:
                 for number in chunk
             )
             jobs.extend(await self._read_all(
-                f"{ELIGIBLE_JOBS} and ({restriction})",
-                "customer_job_lookup",
+                f"{base_restriction} and ({restriction})",
+                stage,
+                fields,
             ))
         return jobs
 
-    async def _read_all(self, restriction: str, stage: str) -> list[dict[str, Any]]:
+    async def _read_all(
+        self,
+        restriction: str,
+        stage: str,
+        fields: list[str] = JOB_CSE_MARKET_FIELDS,
+    ) -> list[dict[str, Any]]:
         jobs: list[dict[str, Any]] = []
         offset = 0
         prior_page: tuple[str, str] | None = None
@@ -64,7 +93,7 @@ class MaconomyJobService:
             page = await self._maconomy._filter_records(
                 container="jobs",
                 restriction=restriction,
-                fields=JOB_CSE_MARKET_FIELDS,
+                fields=fields,
                 limit=JOB_PAGE_SIZE,
                 offset=offset,
                 stage=stage,
