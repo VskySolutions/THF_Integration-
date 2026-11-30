@@ -28,6 +28,9 @@ from app.features.sap_concur_engagements_and_tasks_integration.routers import (
 from app.features.sap_concur_vendor_integration.routers.sap_concur_vendors import (
     router as sap_concur_vendors_router,
 )
+from app.features.sap_concur_vendor_payment_integration.routers.sap_concur_vendor_payments import (
+    router as sap_concur_vendor_payments_router,    
+)
 from app.features.exception_logs import install_exception_logging
 from app.features.schedular_services import (
     PaycorPayrollSchedulerService,
@@ -140,6 +143,7 @@ app.include_router(
     sap_concur_engagements_tasks_router, prefix=settings.api_v1_prefix
 )
 app.include_router(sap_concur_vendors_router, prefix=settings.api_v1_prefix)
+app.include_router(sap_concur_vendor_payments_router, prefix=settings.api_v1_prefix)
 
 app.include_router(pending_cch_task_mapping_router, prefix=settings.api_v1_prefix)
 app.include_router(manual_cch_task_mapping_router, prefix=settings.api_v1_prefix)
