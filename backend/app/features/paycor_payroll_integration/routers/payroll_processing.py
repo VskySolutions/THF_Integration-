@@ -311,13 +311,14 @@ async def create_journal_for_planner(
                 "linesCount": 0,
             }
 
-        creation_result = await maconomy_service.create_journal_with_lines(
+        # Planner-specific journal creation
+        creation_result_single_planner = await maconomy_service.create_journal_with_lines(
             card_data=validation["card_data"],
             lines=validation["lines"],
         )
 
-        mac_journal_number = str(creation_result.get("journalNumber") or "")
-        mac_instance_id = str(creation_result.get("instanceId") or "")
+        mac_journal_number = str(creation_result_single_planner.get("journalNumber") or "")
+        mac_instance_id = str(creation_result_single_planner.get("instanceId") or "")
 
         for acc_num, raw_count in valid_accounts:
             mapping_record, _ = await create_pending_mapping(
@@ -495,7 +496,7 @@ async def sync_payroll_to_maconomy(
         valid_account_lines: list[tuple[str, str, str, int]] = []
         skipped_zero_accounts: list[str] = []
 
-        primary_planner = next(iter(seen_planners), "ALL")
+        primary_planner = next(iter(sorted(seen_planners)), "ALL")
 
         for (acc_num, dept_desc, entity_code), acc_records in grouped.items():
             # Skip unassigned or non-numeric account codes to prevent Maconomy line rejection
@@ -537,11 +538,22 @@ async def sync_payroll_to_maconomy(
             valid_account_lines.append((acc_num, dept_desc, entity_code, len(acc_records)))
 
         # ---- Pre-flight: Validate accounts exist in Maconomy Chart of Accounts ----
+        shared_reconnect_token: str | None = None
         if lines:
             our_account_numbers: set[str] = {acc for acc, _, _, _ in valid_account_lines}
 
             try:
-                maconomy_valid_accounts = await maconomy_service.get_valid_maconomy_accounts()
+                # Use a single shared client and reconnect token for pre-flight and journal creation
+                shared_client = await maconomy_service._get_client()
+                try:
+                    shared_reconnect_token = await maconomy_service.get_reconnect_token(shared_client)
+                    maconomy_valid_accounts = await maconomy_service.get_valid_maconomy_accounts(
+                        client=shared_client,
+                        reconnect_token=shared_reconnect_token,
+                    )
+                finally:
+                    if maconomy_service._external_client is None:
+                        await shared_client.aclose()
             except Exception as exc:
                 LOGGER.warning(
                     "Could not fetch Maconomy Chart of Accounts for validation: %s — proceeding without pre-flight check",
@@ -579,9 +591,8 @@ async def sync_payroll_to_maconomy(
                             still_valid.append((acc_num, dept_desc, entity_code, raw_count))
 
                     valid_account_lines = still_valid
-                    # Remove the corresponding dict lines as well
-                    valid_acc_set = {acc for acc, _, _, _ in valid_account_lines}
-                    lines = [l for l in lines if l.get("accountnumber") in valid_acc_set]
+                    # If an account number doesn't exist in Maconomy, remove all its lines
+                    lines = [l for l in lines if l.get("accountnumber") not in missing_accounts]
 
         if not lines:
             await create_integration_log(
@@ -613,23 +624,26 @@ async def sync_payroll_to_maconomy(
                 "linesCount": 0,
             }
 
-        creation_result = await maconomy_service.create_journal_with_lines(
+        creation_result_batch = await maconomy_service.create_journal_with_lines(
             card_data=validation["card_data"],
             lines=validation["lines"],
+            reconnect_token=shared_reconnect_token,
         )
 
-        mac_journal_number = str(creation_result.get("journalNumber") or "")
-        mac_instance_id = str(creation_result.get("instanceId") or "")
-        failed_lines = creation_result.get("failedLines", [])
+        mac_journal_number = str(creation_result_batch.get("journalNumber") or "")
+        mac_instance_id = str(creation_result_batch.get("instanceId") or "")
+        failed_lines = creation_result_batch.get("failedLines", [])
 
         for acc_num, dept_desc, entity_code, raw_count in valid_account_lines:
+            # entrytext is capped at 100 chars in mapper — truncate dept_desc for accurate matching
+            dept_key = dept_desc[:100] if dept_desc else ""
             # Check if this account + department line failed
             failed_entry = next(
                 (
                     f for f in failed_lines
                     if f.get("accountnumber") == acc_num
                     and f.get("line", {}).get("entityname") == entity_code
-                    and f.get("line", {}).get("entrytext") == dept_desc
+                    and f.get("line", {}).get("entrytext") == dept_key
                 ),
                 None,
             )
@@ -685,7 +699,7 @@ async def sync_payroll_to_maconomy(
                 )
 
         overall_status = (
-            "PARTIAL_SUCCESS" if failed_lines and creation_result.get("linesCount", 0) > 0
+            "PARTIAL_SUCCESS" if failed_lines and creation_result_batch.get("linesCount", 0) > 0
             else "SUCCESS" if not failed_lines
             else "FAILED"
         )
@@ -697,7 +711,7 @@ async def sync_payroll_to_maconomy(
             "plannersCount": len(seen_planners),
             "totalRawRecords": len(all_gl_records),
             "linesSummarized": len(lines),
-            "linesSubmitted": creation_result.get("linesCount", 0),
+            "linesSubmitted": creation_result_batch.get("linesCount", 0),
             "linesFailed": len(failed_lines),
             "failedAccounts": [
                 f"{f.get('accountnumber')} ({f.get('line', {}).get('entrytext', '')})"

@@ -163,9 +163,10 @@ class MaconomyGeneralJournalService:
     async def get_valid_maconomy_accounts(
         self,
         client: httpx.AsyncClient | None = None,
-        limit: int = 2000,
+        limit: int = 1000,
+        reconnect_token: str | None = None,
     ) -> set[str]:
-        """Fetch all existing account numbers from Maconomy accountcard/filter.
+        """Fetch all existing account numbers from Maconomy accountcard/filter with pagination.
 
         Returns a set of normalized, uppercase account numbers present in Maconomy.
         """
@@ -178,39 +179,53 @@ class MaconomyGeneralJournalService:
             should_close = self._external_client is None
 
         try:
-            reconnect_token = await self.get_reconnect_token(client)
+            if not reconnect_token:
+                reconnect_token = await self.get_reconnect_token(client)
             headers = self._container_headers(reconnect_token)
-            payload = {
-                "fields": ["accountnumber", "blocked"],
-                "limit": limit,
-            }
-
-            response = await client.post(url, headers=headers, json=payload)
-            if response.is_error:
-                LOGGER.error(
-                    "Maconomy accountcard/filter failed: %s - %s",
-                    response.status_code,
-                    response.text,
-                )
-                raise MaconomyGeneralJournalServiceError(
-                    f"Failed to fetch Maconomy accounts: {response.text}",
-                    status_code=response.status_code,
-                )
-
-            res_json = response.json()
-            records = (
-                res_json.get("panes", {})
-                .get("filter", {})
-                .get("records", [])
-            )
 
             valid_accounts: set[str] = set()
-            for rec in records:
-                data = rec.get("data", {})
-                acc = str(data.get("accountnumber") or "").strip()
-                is_blocked = bool(data.get("blocked", False))
-                if acc and not is_blocked:
-                    valid_accounts.add(acc)
+            offset = 0
+
+            while True:
+                payload = {
+                    "fields": ["accountnumber", "blocked"],
+                    "limit": limit,
+                    "offset": offset,
+                }
+
+                response = await client.post(url, headers=headers, json=payload)
+                if response.is_error:
+                    LOGGER.error(
+                        "Maconomy accountcard/filter failed: %s - %s",
+                        response.status_code,
+                        response.text,
+                    )
+                    raise MaconomyGeneralJournalServiceError(
+                        f"Failed to fetch Maconomy accounts: {response.text}",
+                        status_code=response.status_code,
+                    )
+
+                res_json = response.json()
+                records = (
+                    res_json.get("panes", {})
+                    .get("filter", {})
+                    .get("records", [])
+                )
+
+                if not records:
+                    break
+
+                for rec in records:
+                    data = rec.get("data", {})
+                    acc = str(data.get("accountnumber") or "").strip()
+                    is_blocked = bool(data.get("blocked", False))
+                    if acc and not is_blocked:
+                        valid_accounts.add(acc)
+
+                if len(records) < limit:
+                    break
+
+                offset += len(records)
 
             LOGGER.info("Fetched %d active accounts from Maconomy Chart of Accounts", len(valid_accounts))
             return valid_accounts
@@ -494,17 +509,19 @@ class MaconomyGeneralJournalService:
         card_data: dict[str, Any],
         lines: list[dict[str, Any]],
         container_name: str = "generaljournal",
+        reconnect_token: str | None = None,
     ) -> dict[str, Any]:
         """
         Orchestrate the full creation of a Maconomy General Journal:
-        1. Obtain reconnect token.
+        1. Obtain reconnect token (if not provided).
         2. Create container instance.
         3. Initialize card pane.
         4. Submit card header data.
         5. For each line, initialize and submit line item into table pane.
         """
         async with httpx.AsyncClient(timeout=self.timeout) as client:
-            reconnect_token = await self.get_reconnect_token(client)
+            if not reconnect_token:
+                reconnect_token = await self.get_reconnect_token(client)
 
             instance_id, concurrency_token = await self.create_journal_instance(
                 client=client,
@@ -588,25 +605,34 @@ class MaconomyGeneralJournalService:
                 json={"data": card_data},
             )
             if save_resp.is_error:
-                LOGGER.warning(
-                    "Maconomy save journal card returned %s: %s",
+                LOGGER.error(
+                    "Maconomy save journal card failed with status %s: %s",
                     save_resp.status_code,
                     save_resp.text,
                 )
-            else:
-                card_records = (
-                    save_resp.json()
-                    .get("panes", {})
-                    .get("card", {})
-                    .get("records", [])
+                raise MaconomyGeneralJournalServiceError(
+                    f"Failed to save Maconomy journal card: {save_resp.text}",
+                    status_code=save_resp.status_code,
                 )
-                if card_records:
-                    submitted_card = card_records[0].get("data", submitted_card)
+
+            card_records = (
+                save_resp.json()
+                .get("panes", {})
+                .get("card", {})
+                .get("records", [])
+            )
+            if card_records:
+                submitted_card = card_records[0].get("data", submitted_card)
 
             journal_number = (
                 submitted_card.get("journalnumber")
                 or submitted_card.get("journalNumber")
             )
+            if not journal_number:
+                raise MaconomyGeneralJournalServiceError(
+                    "Maconomy saved journal card but journalNumber was not returned",
+                    status_code=502,
+                )
 
             return {
                 "instanceId": instance_id,
