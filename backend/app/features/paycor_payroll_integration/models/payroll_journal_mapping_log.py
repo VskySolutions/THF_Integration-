@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
 
 class PaycorPayrollJournalMappingLog(Base):
-    """Database model mapping Paycor payrun departments to Maconomy general journals."""
+    """Database model mapping Paycor payrun accounts to Maconomy general journals."""
 
     __tablename__ = "paycor_payroll_journal_mapping_log"
 
@@ -34,8 +34,9 @@ class PaycorPayrollJournalMappingLog(Base):
         UniqueConstraint(
             "paycor_legal_entity_id",
             "paycor_planner_id",
-            "department",
-            name="uq_paycor_payroll_mapping_entity_planner_department",
+            "account_number",
+            "entity_code",
+            name="uq_paycor_payroll_mapping_entity_planner_account_entity",
         ),
     )
 
@@ -54,7 +55,7 @@ class PaycorPayrollJournalMappingLog(Base):
         nullable=False,
     )
 
-    department: Mapped[str] = mapped_column(
+    account_number: Mapped[str] = mapped_column(
         Text,
         nullable=False,
     )
@@ -101,4 +102,3 @@ class PaycorPayrollJournalMappingLog(Base):
             cascade="all, delete-orphan",
         )
     )
-

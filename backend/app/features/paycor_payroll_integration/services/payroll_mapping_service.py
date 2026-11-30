@@ -9,19 +9,24 @@ from app.features.paycor_payroll_integration.models.payroll_journal_mapping_log 
 )
 
 
-async def get_mapping_by_planner_and_department(
+async def get_mapping_by_planner_and_account(
     session: AsyncSession,
     *,
     legal_entity_id: int,
     planner_id: str,
-    department: str,
+    account_number: str,
+    entity_code: str | None = None,
 ) -> PaycorPayrollJournalMappingLog | None:
-    """Retrieve existing mapping log by legal entity, planner ID, and department."""
-    statement = select(PaycorPayrollJournalMappingLog).where(
+    """Retrieve existing mapping log by legal entity, planner ID, account number, and entity code."""
+    conditions = [
         PaycorPayrollJournalMappingLog.paycor_legal_entity_id == legal_entity_id,
         PaycorPayrollJournalMappingLog.paycor_planner_id == planner_id,
-        PaycorPayrollJournalMappingLog.department == department,
-    )
+        PaycorPayrollJournalMappingLog.account_number == account_number,
+    ]
+    if entity_code is not None:
+        conditions.append(PaycorPayrollJournalMappingLog.entity_code == entity_code)
+
+    statement = select(PaycorPayrollJournalMappingLog).where(*conditions)
     return await session.scalar(statement)
 
 
@@ -30,16 +35,16 @@ async def create_pending_mapping(
     *,
     legal_entity_id: int,
     planner_id: str,
-    department: str,
+    account_number: str,
     entity_code: str | None = None,
     lines_count: int | None = None,
     run_type: str | None = None,
 ) -> tuple[PaycorPayrollJournalMappingLog, bool]:
-    """Create a pending mapping record for a department journal, or fetch existing."""
+    """Create a pending mapping record for an account journal line, or fetch existing."""
     mapping = PaycorPayrollJournalMappingLog(
         paycor_legal_entity_id=legal_entity_id,
         paycor_planner_id=planner_id,
-        department=department,
+        account_number=account_number,
         entity_code=entity_code,
         lines_count=lines_count,
         paycor_run_type=run_type,
@@ -53,11 +58,12 @@ async def create_pending_mapping(
         await session.commit()
     except IntegrityError:
         await session.rollback()
-        existing_mapping = await get_mapping_by_planner_and_department(
+        existing_mapping = await get_mapping_by_planner_and_account(
             session,
             legal_entity_id=legal_entity_id,
             planner_id=planner_id,
-            department=department,
+            account_number=account_number,
+            entity_code=entity_code,
         )
         if existing_mapping is None:
             raise
@@ -100,14 +106,15 @@ async def complete_mapping(
     *,
     maconomy_journal_number: str,
     maconomy_instance_id: str | None = None,
+    entity_code: str | None = None,
     lines_count: int | None = None,
 ) -> PaycorPayrollJournalMappingLog:
-    """Mark department mapping as completed with Maconomy journal identifiers."""
+    """Mark account mapping as completed with Maconomy journal identifiers."""
     return await update_mapping(
         session,
         mapping,
         maconomy_journal_number=maconomy_journal_number,
         maconomy_instance_id=maconomy_instance_id,
+        entity_code=entity_code,
         lines_count=lines_count,
     )
-

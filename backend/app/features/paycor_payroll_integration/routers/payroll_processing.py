@@ -21,10 +21,10 @@ from app.features.paycor_payroll_integration.constants import (
     PAYCOR_PAYROLL_TAG,
 )
 from app.features.paycor_payroll_integration.mappers.payroll_journal_mapper import (
-    group_gl_records_by_department,
-    map_paycor_gl_record_to_maconomy_line,
+    group_gl_records_by_account,
+    group_gl_records_by_account_and_department,
     map_paycor_gl_to_maconomy_card,
-    resolve_entity_code,
+    summarize_account_gl_records,
 )
 from app.features.paycor_payroll_integration.services.integration_log_service import (
     create_integration_log,
@@ -81,7 +81,8 @@ MaconomyJournalServiceDependency = Annotated[
 @router.get(
     "/payroll-processing/{legal_entity_id}",
     response_model=dict[str, Any],
-    summary="Get Paycor payroll processing runs and GL records by legal entity", include_in_schema=False
+    summary="Get Paycor payroll processing runs and GL records by legal entity",
+    include_in_schema=False,
 )
 async def get_payroll_processing(
     legal_entity_id: int,
@@ -179,7 +180,8 @@ async def get_payroll_processing(
 @router.get(
     "/general-ledger-with-employee/{legal_entity_id}",
     response_model=dict[str, Any],
-    summary="Get Paycor GL records with employee details for a specific planner",include_in_schema=False
+    summary="Get Paycor GL records with employee details for a specific planner",
+    include_in_schema=False,
 )
 async def get_general_ledger_with_employee(
     legal_entity_id: int,
@@ -207,7 +209,8 @@ async def get_general_ledger_with_employee(
 @router.post(
     "/create-journal-for-planner/{legal_entity_id}/{planner_id}",
     response_model=dict[str, Any],
-    summary="Create department-wise Maconomy General Journals for a single planner",include_in_schema=False
+    summary="Create summarized Maconomy General Journal grouped by account number for a single planner",
+    include_in_schema=False,
 )
 async def create_journal_for_planner(
     legal_entity_id: int,
@@ -222,7 +225,7 @@ async def create_journal_for_planner(
     settings: Settings = Depends(get_settings),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """Fetch Paycor GL data, group by department, and generate corresponding Maconomy journals."""
+    """Fetch Paycor GL data, group by account number, and generate a summarized Maconomy journal."""
     try:
         gl_response = await payroll_service.get_general_ledger_with_employee(
             legal_entity_id=legal_entity_id,
@@ -252,161 +255,129 @@ async def create_journal_for_planner(
                 "message": f"No GL records found for planner {planner_id}",
             }
 
-        emp_lookup = await payroll_service.get_employee_number_lookup(
-            legal_entity_id=legal_entity_id
-        )
-        work_location_lookup = await payroll_service.get_employee_work_location_lookup(
-            legal_entity_id=legal_entity_id
+        grouped = group_gl_records_by_account(records=records)
+
+        lines: list[dict[str, Any]] = []
+        valid_accounts: list[tuple[str, int]] = []
+
+        for acc_num, acc_records in grouped.items():
+            summarized_line = summarize_account_gl_records(
+                account_number=acc_num,
+                records=acc_records,
+                default_entry_date=transaction_date,
+            )
+
+            if summarized_line is None:
+                LOGGER.info(
+                    "Skipping zero-balance account %s in planner %s",
+                    acc_num,
+                    planner_id,
+                )
+                await create_integration_log(
+                    session=db,
+                    settings=settings,
+                    status=IntegrationStatus.SKIPPED,
+                    action=IntegrationAction.CREATE,
+                    message=f"Account {acc_num} skipped: Net zero balance ($0.00)",
+                    paycor_planner_id=planner_id,
+                    account_number=acc_num,
+                )
+                continue
+
+            lines.append(summarized_line)
+            valid_accounts.append((acc_num, len(acc_records)))
+
+        card_data = map_paycor_gl_to_maconomy_card(
+            planner_id=planner_id,
+            company_number=company_number,
+            transaction_date=transaction_date,
+            description=description,
         )
 
-        grouped = group_gl_records_by_department(
-            records=records,
-            work_location_map=work_location_lookup,
-            employee_id_map=emp_lookup,
+        validation = validate_journal_payload(card_data, lines)
+        if not validation["should_create"]:
+            await create_integration_log(
+                session=db,
+                settings=settings,
+                status=IntegrationStatus.SKIPPED,
+                action=IntegrationAction.CREATE,
+                message=validation["skip_reason"],
+                paycor_planner_id=planner_id,
+            )
+            return {
+                "plannerId": planner_id,
+                "status": "SKIPPED",
+                "message": validation["skip_reason"],
+                "linesCount": 0,
+            }
+
+        creation_result = await maconomy_service.create_journal_with_lines(
+            card_data=validation["card_data"],
+            lines=validation["lines"],
         )
 
-        journals_created: list[dict[str, Any]] = []
-        department_errors: list[dict[str, Any]] = []
+        mac_journal_number = str(creation_result.get("journalNumber") or "")
+        mac_instance_id = str(creation_result.get("instanceId") or "")
 
-        for (dept_name, loc_name), dept_records in grouped.items():
-            dept_label = f"{dept_name} - {loc_name}"
-            resolved_entity = resolve_entity_code(dept_name)
+        for acc_num, raw_count in valid_accounts:
             mapping_record, _ = await create_pending_mapping(
                 session=db,
                 legal_entity_id=legal_entity_id,
                 planner_id=planner_id,
-                department=dept_label,
-                entity_code=resolved_entity,
-                lines_count=len(dept_records),
+                account_number=acc_num,
+                lines_count=raw_count,
                 run_type=run_type,
             )
-
-            try:
-                card_data = map_paycor_gl_to_maconomy_card(
-                    planner_id=planner_id,
-                    group_id=group_id,
-                    run_type=run_type,
-                    company_number=company_number,
-                    transaction_date=transaction_date,
-                    description=description,
-                    department_description=dept_name,
-                    work_location=loc_name,
-                )
-
-                raw_mapped_lines = [
-                    map_paycor_gl_record_to_maconomy_line(
-                        r,
-                        employee_id_map=emp_lookup,
-                        department_description=dept_name,
-                        work_location_map=work_location_lookup,
-                    )
-                    for r in dept_records
-                ]
-                # Filter out lines that have 0 amount (both debit and credit are 0.0)
-                non_zero_lines = [
-                    line for line in raw_mapped_lines
-                    if (line.get("debitbase") or 0.0) > 0 or (line.get("creditbase") or 0.0) > 0
-                ]
-                lines = non_zero_lines
-
-                # Validate whether journal should be created
-                validation = validate_journal_payload(card_data, lines)
-                if not validation["should_create"]:
-                    LOGGER.info(
-                        "Skipping Maconomy journal creation for department '%s' in planner %s: %s",
-                        dept_label,
-                        planner_id,
-                        validation["skip_reason"],
-                    )
-                    await create_integration_log(
-                        session=db,
-                        settings=settings,
-                        status=IntegrationStatus.SKIPPED,
-                        action=IntegrationAction.CREATE,
-                        message=validation["skip_reason"],
-                        paycor_planner_id=planner_id,
-                        department=dept_label,
-                        journal_mapping_log=mapping_record,
-                    )
-                    journals_created.append({
-                        "department": dept_label,
-                        "status": "SKIPPED",
-                        "message": validation["skip_reason"],
-                        "linesCount": 0,
-                    })
-                    continue
-
-                creation_result = await maconomy_service.create_journal_with_lines(
-                    card_data=validation["card_data"],
-                    lines=validation["lines"],
-                )
-
-                # Persist completed mapping and success audit log
-                mac_journal_number = str(creation_result.get("journalNumber") or "")
-                mac_instance_id = str(creation_result.get("instanceId") or "")
-
-                await complete_mapping(
-                    session=db,
-                    mapping=mapping_record,
-                    maconomy_journal_number=mac_journal_number,
-                    maconomy_instance_id=mac_instance_id,
-                    lines_count=validation["lines_count"],
-                )
-                await create_integration_log(
-                    session=db,
-                    settings=settings,
-                    status=IntegrationStatus.SUCCESS,
-                    action=IntegrationAction.CREATE,
-                    message=f"Created Maconomy journal {mac_journal_number}",
-                    paycor_planner_id=planner_id,
-                    department=dept_label,
-                    journal_mapping_log=mapping_record,
-                )
-
-                journals_created.append({
-                    "department": dept_label,
-                    "status": "SUCCESS",
-                    "linesCount": validation["lines_count"],
-                    "maconomy": creation_result,
-                })
-            except Exception as dept_err:
-                LOGGER.error(
-                    "Failed to create journal for department '%s' in planner %s: %s",
-                    dept_label,
-                    planner_id,
-                    dept_err,
-                )
-                await create_integration_log(
-                    session=db,
-                    settings=settings,
-                    status=IntegrationStatus.FAILED,
-                    action=IntegrationAction.CREATE,
-                    message=str(dept_err),
-                    paycor_planner_id=planner_id,
-                    department=dept_label,
-                    journal_mapping_log=mapping_record,
-                )
-                department_errors.append({
-                    "department": dept_label,
-                    "error": str(dept_err),
-                })
+            await complete_mapping(
+                session=db,
+                mapping=mapping_record,
+                maconomy_journal_number=mac_journal_number,
+                maconomy_instance_id=mac_instance_id,
+                lines_count=raw_count,
+            )
+            await create_integration_log(
+                session=db,
+                settings=settings,
+                status=IntegrationStatus.SUCCESS,
+                action=IntegrationAction.CREATE,
+                message=f"Created Maconomy journal {mac_journal_number} line for account {acc_num}",
+                paycor_planner_id=planner_id,
+                account_number=acc_num,
+                journal_mapping_log=mapping_record,
+            )
 
         return {
-            "status": "SUCCESS" if not department_errors else "PARTIAL_SUCCESS",
-            "legalEntityId": legal_entity_id,
             "plannerId": planner_id,
-            "departmentsProcessed": len(journals_created),
-            "journals": journals_created,
-            "errors": department_errors,
+            "status": "SUCCESS",
+            "maconomyJournalNumber": mac_journal_number,
+            "linesCount": len(lines),
+            "accountsProcessed": len(valid_accounts),
         }
 
-    except (PaycorPayrollServiceError, MaconomyGeneralJournalServiceError) as exc:
+    except MaconomyGeneralJournalServiceError as exc:
+        LOGGER.exception("Maconomy error creating journal for planner %s: %s", planner_id, exc)
+        await create_integration_log(
+            session=db,
+            settings=settings,
+            status=IntegrationStatus.FAILED,
+            action=IntegrationAction.CREATE,
+            message=f"Maconomy API error: {exc.message}",
+            paycor_planner_id=planner_id,
+        )
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except Exception as exc:
-        LOGGER.exception("Error in create_journal_for_planner: %s", exc)
+        LOGGER.exception("Unexpected error creating journal for planner %s: %s", planner_id, exc)
+        await create_integration_log(
+            session=db,
+            settings=settings,
+            status=IntegrationStatus.FAILED,
+            action=IntegrationAction.CREATE,
+            message=f"Internal error: {exc}",
+            paycor_planner_id=planner_id,
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error: {exc}",
+            detail=f"Internal error: {exc}",
         )
 
 
@@ -420,7 +391,7 @@ async def create_journal_for_planner(
         )
     ],
     response_model=dict[str, Any],
-    summary="Sync all Paycor payroll payruns into department-wise Maconomy General Journals",
+    summary="Sync all Paycor payroll payruns into an account-number-summarized Maconomy General Journal",
 )
 async def sync_payroll_to_maconomy(
     company_number: str = Query(default=DEFAULT_COMPANY_NUMBER, alias="companyNumber"),
@@ -443,7 +414,7 @@ async def sync_payroll_to_maconomy(
     settings: Settings = Depends(get_settings),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """Execute end-to-end sync of all Paycor payruns into Maconomy journals segregated by department."""
+    """Execute end-to-end sync of all Paycor payruns consolidated and grouped by account number into Maconomy."""
     legal_entity_id = DEFAULT_LEGAL_ENTITY_ID
     try:
         payroll_processing_result = await payroll_service.get_payroll_processing(
@@ -460,15 +431,7 @@ async def sync_payroll_to_maconomy(
         )
 
         seen_planners: set[str] = set()
-        journals_created: list[dict[str, Any]] = []
-        errors: list[dict[str, Any]] = []
-
-        emp_lookup = await payroll_service.get_employee_number_lookup(
-            legal_entity_id=legal_entity_id
-        )
-        work_location_lookup = await payroll_service.get_employee_work_location_lookup(
-            legal_entity_id=legal_entity_id
-        )
+        all_gl_records: list[dict[str, Any]] = []
 
         for record in records:
             raw_planner_id = (
@@ -484,9 +447,6 @@ async def sync_payroll_to_maconomy(
                 continue
             seen_planners.add(planner_id)
 
-            group_id = record.get("groupId") or record.get("groupID")
-            run_type = record.get("runType") or record.get("runtype")
-
             try:
                 gl_data = await payroll_service.get_general_ledger_with_employee(
                     legal_entity_id=legal_entity_id,
@@ -500,7 +460,9 @@ async def sync_payroll_to_maconomy(
                     else []
                 )
 
-                if not gl_records:
+                if gl_records:
+                    all_gl_records.extend(gl_records)
+                else:
                     await create_integration_log(
                         session=db,
                         settings=settings,
@@ -509,183 +471,263 @@ async def sync_payroll_to_maconomy(
                         message="No GL records found for planner",
                         paycor_planner_id=planner_id,
                     )
-                    journals_created.append({
-                        "plannerId": planner_id,
-                        "status": "SKIPPED",
-                        "message": "No GL records found",
-                    })
-                    continue
-
-                grouped = group_gl_records_by_department(
-                    records=gl_records,
-                    work_location_map=work_location_lookup,
-                    employee_id_map=emp_lookup,
-                )
-
-                dept_journals: list[dict[str, Any]] = []
-                dept_errors: list[dict[str, Any]] = []
-
-                for (dept_name, loc_name), dept_records in grouped.items():
-                    dept_label = f"{dept_name} - {loc_name}"
-                    resolved_entity = resolve_entity_code(dept_name)
-                    mapping_record, _ = await create_pending_mapping(
-                        session=db,
-                        legal_entity_id=legal_entity_id,
-                        planner_id=planner_id,
-                        department=dept_label,
-                        entity_code=resolved_entity,
-                        lines_count=len(dept_records),
-                        run_type=run_type,
-                    )
-
-                    try:
-                        card_data = map_paycor_gl_to_maconomy_card(
-                            planner_id=planner_id,
-                            group_id=group_id,
-                            run_type=run_type,
-                            company_number=company_number,
-                            department_description=dept_name,
-                            work_location=loc_name,
-                        )
-                        raw_mapped_lines = [
-                            map_paycor_gl_record_to_maconomy_line(
-                                r,
-                                employee_id_map=emp_lookup,
-                                department_description=dept_name,
-                                work_location_map=work_location_lookup,
-                            )
-                            for r in dept_records
-                        ]
-                        # Filter out lines that have 0 amount (both debit and credit are 0.0)
-                        non_zero_lines = [
-                            line for line in raw_mapped_lines
-                            if (line.get("debitbase") or 0.0) > 0 or (line.get("creditbase") or 0.0) > 0
-                        ]
-                        lines = non_zero_lines
-
-                        # Validate whether journal should be created
-                        validation = validate_journal_payload(card_data, lines)
-                        if not validation["should_create"]:
-                            LOGGER.info(
-                                "Skipping Maconomy journal creation for department '%s' in planner %s: %s",
-                                dept_label,
-                                planner_id,
-                                validation["skip_reason"],
-                            )
-                            await create_integration_log(
-                                session=db,
-                                settings=settings,
-                                status=IntegrationStatus.SKIPPED,
-                                action=IntegrationAction.CREATE,
-                                message=validation["skip_reason"],
-                                paycor_planner_id=planner_id,
-                                department=dept_label,
-                                journal_mapping_log=mapping_record,
-                            )
-                            dept_journals.append({
-                                "department": dept_label,
-                                "status": "SKIPPED",
-                                "message": validation["skip_reason"],
-                                "linesCount": 0,
-                            })
-                            continue
-
-                        creation_res = await maconomy_service.create_journal_with_lines(
-                            card_data=validation["card_data"],
-                            lines=validation["lines"],
-                        )
-
-                        mac_journal_number = str(creation_res.get("journalNumber") or "")
-                        mac_instance_id = str(creation_res.get("instanceId") or "")
-
-                        await complete_mapping(
-                            session=db,
-                            mapping=mapping_record,
-                            maconomy_journal_number=mac_journal_number,
-                            maconomy_instance_id=mac_instance_id,
-                            lines_count=validation["lines_count"],
-                        )
-                        await create_integration_log(
-                            session=db,
-                            settings=settings,
-                            status=IntegrationStatus.SUCCESS,
-                            action=IntegrationAction.CREATE,
-                            message=f"Created Maconomy journal {mac_journal_number}",
-                            paycor_planner_id=planner_id,
-                            department=dept_label,
-                            journal_mapping_log=mapping_record,
-                        )
-
-                        dept_journals.append({
-                            "department": dept_label,
-                            "status": "SUCCESS",
-                            "linesCount": validation["lines_count"],
-                            "maconomy": creation_res,
-                        })
-                    except Exception as dept_err:
-                        LOGGER.error(
-                            "Failed to create journal for department '%s' in planner %s: %s",
-                            dept_label,
-                            planner_id,
-                            dept_err,
-                        )
-                        await create_integration_log(
-                            session=db,
-                            settings=settings,
-                            status=IntegrationStatus.FAILED,
-                            action=IntegrationAction.CREATE,
-                            message=str(dept_err),
-                            paycor_planner_id=planner_id,
-                            department=dept_label,
-                            journal_mapping_log=mapping_record,
-                        )
-                        dept_errors.append({
-                            "department": dept_label,
-                            "error": str(dept_err),
-                        })
-
-                journals_created.append({
-                    "plannerId": planner_id,
-                    "groupId": group_id,
-                    "runType": run_type,
-                    "status": "SUCCESS" if not dept_errors else "PARTIAL_SUCCESS",
-                    "departmentsProcessed": len(dept_journals),
-                    "journals": dept_journals,
-                    "departmentErrors": dept_errors,
-                })
-
-            except Exception as planner_err:
-                LOGGER.error(
-                    "Failed to process planner %s: %s",
-                    planner_id,
-                    planner_err,
-                )
+            except Exception as exc:
+                LOGGER.exception("Error fetching GL records for planner %s: %s", planner_id, exc)
                 await create_integration_log(
                     session=db,
                     settings=settings,
                     status=IntegrationStatus.FAILED,
                     action=IntegrationAction.CREATE,
-                    message=str(planner_err),
+                    message=f"Failed to fetch GL records for planner {planner_id}: {exc}",
                     paycor_planner_id=planner_id,
                 )
-                errors.append({
-                    "plannerId": planner_id,
-                    "error": str(planner_err),
-                })
 
-        return {
-            "legalEntityId": legal_entity_id,
-            "totalPayrunsFound": len(seen_planners),
-            "createdJournals": journals_created,
-            "errors": errors,
-        }
+        if not all_gl_records:
+            return {
+                "status": "SKIPPED",
+                "message": "No GL records found across any Paycor payrun planners.",
+                "plannersChecked": list(seen_planners),
+            }
 
-    except PaycorPayrollServiceError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message)
-    except Exception as exc:
-        LOGGER.exception("Unexpected error in sync_payroll_to_maconomy: %s", exc)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error: {exc}",
+        grouped = group_gl_records_by_account_and_department(records=all_gl_records)
+
+        lines: list[dict[str, Any]] = []
+        valid_account_lines: list[tuple[str, str, str, int]] = []
+        skipped_zero_accounts: list[str] = []
+
+        primary_planner = next(iter(seen_planners), "ALL")
+
+        for (acc_num, dept_desc, entity_code), acc_records in grouped.items():
+            # Skip unassigned or non-numeric account codes to prevent Maconomy line rejection
+            if acc_num == "UNASSIGNED" or not acc_num.isdigit():
+                skipped_zero_accounts.append(f"{acc_num} ({dept_desc}) [Invalid Account]")
+                await create_integration_log(
+                    session=db,
+                    settings=settings,
+                    status=IntegrationStatus.SKIPPED,
+                    action=IntegrationAction.CREATE,
+                    message=f"Account '{acc_num}' ({dept_desc}) skipped: Missing or non-numeric account code in Paycor GL.",
+                    paycor_planner_id=primary_planner,
+                    account_number=acc_num,
+                )
+                continue
+
+            summarized_line = summarize_account_gl_records(
+                account_number=acc_num,
+                records=acc_records,
+                default_entry_date=from_check_date,
+                department_description=dept_desc,
+                entity_name=entity_code,
+            )
+
+            if summarized_line is None:
+                skipped_zero_accounts.append(f"{acc_num} ({dept_desc})")
+                await create_integration_log(
+                    session=db,
+                    settings=settings,
+                    status=IntegrationStatus.SKIPPED,
+                    action=IntegrationAction.CREATE,
+                    message=f"Account {acc_num} ({dept_desc}) skipped: Net zero balance ($0.00)",
+                    paycor_planner_id=primary_planner,
+                    account_number=acc_num,
+                )
+                continue
+
+            lines.append(summarized_line)
+            valid_account_lines.append((acc_num, dept_desc, entity_code, len(acc_records)))
+
+        # ---- Pre-flight: Validate accounts exist in Maconomy Chart of Accounts ----
+        if lines:
+            our_account_numbers: set[str] = {acc for acc, _, _, _ in valid_account_lines}
+
+            try:
+                maconomy_valid_accounts = await maconomy_service.get_valid_maconomy_accounts()
+            except Exception as exc:
+                LOGGER.warning(
+                    "Could not fetch Maconomy Chart of Accounts for validation: %s — proceeding without pre-flight check",
+                    exc,
+                )
+                maconomy_valid_accounts = None
+
+            if maconomy_valid_accounts is not None:
+                missing_accounts = our_account_numbers - maconomy_valid_accounts
+
+                if missing_accounts:
+                    LOGGER.info(
+                        "Pre-flight: %d account(s) not found in Maconomy Chart of Accounts: %s — marking as SKIPPED",
+                        len(missing_accounts),
+                        missing_accounts,
+                    )
+                    # Remove all lines belonging to missing accounts and log them to DB
+                    still_valid: list[tuple[str, str, str, int]] = []
+                    for acc_num, dept_desc, entity_code, raw_count in valid_account_lines:
+                        if acc_num in missing_accounts:
+                            skipped_zero_accounts.append(f"{acc_num} ({dept_desc}) [Not in Maconomy]")
+                            await create_integration_log(
+                                session=db,
+                                settings=settings,
+                                status=IntegrationStatus.SKIPPED,
+                                action=IntegrationAction.CREATE,
+                                message=(
+                                    f"Account {acc_num} ({dept_desc}) skipped: "
+                                    "Account does not exist in Maconomy Chart of Accounts."
+                                ),
+                                paycor_planner_id=primary_planner,
+                                account_number=acc_num,
+                            )
+                        else:
+                            still_valid.append((acc_num, dept_desc, entity_code, raw_count))
+
+                    valid_account_lines = still_valid
+                    # Remove the corresponding dict lines as well
+                    valid_acc_set = {acc for acc, _, _, _ in valid_account_lines}
+                    lines = [l for l in lines if l.get("accountnumber") in valid_acc_set]
+
+        if not lines:
+            await create_integration_log(
+                session=db,
+                settings=settings,
+                status=IntegrationStatus.SKIPPED,
+                action=IntegrationAction.CREATE,
+                message="All grouped account lines resulted in zero net balance. No journal created.",
+                paycor_planner_id=primary_planner,
+            )
+            return {
+                "status": "SKIPPED",
+                "message": "All grouped account lines resulted in zero net balance.",
+                "skippedAccounts": skipped_zero_accounts,
+            }
+
+        card_data = map_paycor_gl_to_maconomy_card(
+            planner_id=primary_planner,
+            company_number=company_number,
+            transaction_date=from_check_date,
+            description=f"Paycor Payroll Summary ({len(lines)} lines)",
         )
 
+        validation = validate_journal_payload(card_data, lines)
+        if not validation["should_create"]:
+            return {
+                "status": "SKIPPED",
+                "message": validation["skip_reason"],
+                "linesCount": 0,
+            }
+
+        creation_result = await maconomy_service.create_journal_with_lines(
+            card_data=validation["card_data"],
+            lines=validation["lines"],
+        )
+
+        mac_journal_number = str(creation_result.get("journalNumber") or "")
+        mac_instance_id = str(creation_result.get("instanceId") or "")
+        failed_lines = creation_result.get("failedLines", [])
+
+        for acc_num, dept_desc, entity_code, raw_count in valid_account_lines:
+            # Check if this account + department line failed
+            failed_entry = next(
+                (
+                    f for f in failed_lines
+                    if f.get("accountnumber") == acc_num
+                    and f.get("line", {}).get("entityname") == entity_code
+                    and f.get("line", {}).get("entrytext") == dept_desc
+                ),
+                None,
+            )
+            if not failed_entry:
+                failed_entry = next(
+                    (
+                        f for f in failed_lines
+                        if f.get("accountnumber") == acc_num
+                        and f.get("line", {}).get("entityname") == entity_code
+                    ),
+                    None,
+                )
+
+            mapping_record, _ = await create_pending_mapping(
+                session=db,
+                legal_entity_id=legal_entity_id,
+                planner_id=primary_planner,
+                account_number=acc_num,
+                entity_code=entity_code,
+                lines_count=raw_count,
+            )
+
+            if failed_entry:
+                # Record the failed line in DB
+                await create_integration_log(
+                    session=db,
+                    settings=settings,
+                    status=IntegrationStatus.FAILED,
+                    action=IntegrationAction.CREATE,
+                    message=f"Journal line failed for account {acc_num} ({dept_desc}): {failed_entry.get('error', 'Unknown error')}",
+                    paycor_planner_id=primary_planner,
+                    account_number=acc_num,
+                    journal_mapping_log=mapping_record,
+                )
+            else:
+                await complete_mapping(
+                    session=db,
+                    mapping=mapping_record,
+                    maconomy_journal_number=mac_journal_number,
+                    maconomy_instance_id=mac_instance_id,
+                    entity_code=entity_code,
+                    lines_count=raw_count,
+                )
+                await create_integration_log(
+                    session=db,
+                    settings=settings,
+                    status=IntegrationStatus.SUCCESS,
+                    action=IntegrationAction.CREATE,
+                    message=f"Created Maconomy journal {mac_journal_number} line for account {acc_num} ({dept_desc})",
+                    paycor_planner_id=primary_planner,
+                    account_number=acc_num,
+                    journal_mapping_log=mapping_record,
+                )
+
+        overall_status = (
+            "PARTIAL_SUCCESS" if failed_lines and creation_result.get("linesCount", 0) > 0
+            else "SUCCESS" if not failed_lines
+            else "FAILED"
+        )
+
+        return {
+            "status": overall_status,
+            "maconomyJournalNumber": mac_journal_number,
+            "maconomyInstanceId": mac_instance_id,
+            "plannersCount": len(seen_planners),
+            "totalRawRecords": len(all_gl_records),
+            "linesSummarized": len(lines),
+            "linesSubmitted": creation_result.get("linesCount", 0),
+            "linesFailed": len(failed_lines),
+            "failedAccounts": [
+                f"{f.get('accountnumber')} ({f.get('line', {}).get('entrytext', '')})"
+                for f in failed_lines
+            ],
+            "zeroBalanceAccountsSkipped": len(skipped_zero_accounts),
+        }
+
+    except MaconomyGeneralJournalServiceError as exc:
+        LOGGER.exception("Maconomy error during payroll sync: %s", exc)
+        await create_integration_log(
+            session=db,
+            settings=settings,
+            status=IntegrationStatus.FAILED,
+            action=IntegrationAction.CREATE,
+            message=f"Maconomy API error: {exc.message}",
+            paycor_planner_id="ALL",
+        )
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except Exception as exc:
+        LOGGER.exception("Unexpected error during payroll sync: %s", exc)
+        await create_integration_log(
+            session=db,
+            settings=settings,
+            status=IntegrationStatus.FAILED,
+            action=IntegrationAction.CREATE,
+            message=f"Internal error: {exc}",
+            paycor_planner_id="ALL",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Internal error: {exc}",
+        )

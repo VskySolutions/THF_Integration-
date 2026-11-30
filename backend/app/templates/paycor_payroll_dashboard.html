@@ -140,7 +140,7 @@
                         <tr>
                             <th>Time (UTC)</th>
                             <th>Planner ID</th>
-                            <th>Department</th>
+                            <th>Account Number</th>
                             <th>Journal #</th>
                             <th>Action</th>
                             <th>Status</th>
@@ -157,7 +157,7 @@
                             <code class="planner-id" title="{{ log.paycor_planner_id or '' }}">{{ (log.paycor_planner_id or 'Unavailable')[:12] }}&hellip;</code>
                         </td>
                         <td>
-                            <div class="fw-semibold">{{ log.department or (mapping.department if mapping else 'N/A') }}</div>
+                            <div class="fw-semibold">{{ log.account_number or (mapping.account_number if mapping else 'N/A') }}</div>
                             {% if mapping and mapping.entity_code %}
                             <span class="badge text-bg-light border small">Entity {{ mapping.entity_code }}</span>
                             {% endif %}
@@ -187,7 +187,7 @@
                                     data-bs-toggle="modal" data-bs-target="#activityDetailModal"
                                     data-created="{{ log.created_on_utc.strftime('%d %b %Y, %H:%M:%S UTC') }}"
                                     data-planner-id="{{ log.paycor_planner_id or 'Not available' }}"
-                                    data-department="{{ log.department or (mapping.department if mapping else 'Not available') }}"
+                                    data-account-number="{{ log.account_number or (mapping.account_number if mapping else 'Not available') }}"
                                     data-entity-code="{{ mapping.entity_code if mapping and mapping.entity_code else 'Not available' }}"
                                     data-lines-count="{{ mapping.lines_count if mapping and mapping.lines_count is not none else 'Not available' }}"
                                     data-run-type="{{ mapping.paycor_run_type if mapping and mapping.paycor_run_type else 'Not available' }}"
@@ -226,7 +226,7 @@
                 <h3 class="h6 fw-bold mb-3">Paycor & Maconomy Mapping</h3>
                 <div class="row g-3">
                     <div class="col-sm-6"><div class="detail-label">Paycor Planner ID</div><div class="detail-value mt-1 font-monospace small" id="detailPlannerId"></div></div>
-                    <div class="col-sm-6"><div class="detail-label">Department</div><div class="detail-value mt-1 fw-semibold" id="detailDepartment"></div></div>
+                    <div class="col-sm-6"><div class="detail-label">Account Number</div><div class="detail-value mt-1 fw-semibold" id="detailAccountNumber"></div></div>
                     <div class="col-sm-4"><div class="detail-label">Entity Code</div><div class="detail-value mt-1" id="detailEntityCode"></div></div>
                     <div class="col-sm-4"><div class="detail-label">Lines Count</div><div class="detail-value mt-1" id="detailLinesCount"></div></div>
                     <div class="col-sm-4"><div class="detail-label">Paycor Run Type</div><div class="detail-value mt-1" id="detailRunType"></div></div>
@@ -316,7 +316,7 @@
             $('#detailAction').text(button.attr('data-action'));
             $('#detailStatus').text(button.attr('data-status'));
             $('#detailPlannerId').text(button.attr('data-planner-id'));
-            $('#detailDepartment').text(button.attr('data-department'));
+            $('#detailAccountNumber').text(button.attr('data-account-number'));
             $('#detailEntityCode').text(button.attr('data-entity-code'));
             $('#detailLinesCount').text(button.attr('data-lines-count'));
             $('#detailRunType').text(button.attr('data-run-type'));

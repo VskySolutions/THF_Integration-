@@ -60,10 +60,16 @@ GENERAL_JOURNAL_TABLE_FIELDS = [
 class MaconomyGeneralJournalServiceError(Exception):
     """Raised when Maconomy General Journal operation fails."""
 
-    def __init__(self, message: str, status_code: int = 502) -> None:
+    def __init__(
+        self,
+        message: str,
+        status_code: int = 502,
+        concurrency_token: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.status_code = status_code
+        self.concurrency_token = concurrency_token
 
 
 class MaconomyGeneralJournalService:
@@ -153,6 +159,70 @@ class MaconomyGeneralJournalService:
             )
 
         return reconnect_token
+
+    async def get_valid_maconomy_accounts(
+        self,
+        client: httpx.AsyncClient | None = None,
+        limit: int = 2000,
+    ) -> set[str]:
+        """Fetch all existing account numbers from Maconomy accountcard/filter.
+
+        Returns a set of normalized, uppercase account numbers present in Maconomy.
+        """
+        shortname = quote(self.settings.maconomy_shortname, safe="")
+        url = f"{self.settings.maconomy_url}/maconomy-api/containers/{shortname}/accountcard/filter"
+
+        should_close = False
+        if client is None:
+            client = await self._get_client()
+            should_close = self._external_client is None
+
+        try:
+            reconnect_token = await self.get_reconnect_token(client)
+            headers = self._container_headers(reconnect_token)
+            payload = {
+                "fields": ["accountnumber", "blocked"],
+                "limit": limit,
+            }
+
+            response = await client.post(url, headers=headers, json=payload)
+            if response.is_error:
+                LOGGER.error(
+                    "Maconomy accountcard/filter failed: %s - %s",
+                    response.status_code,
+                    response.text,
+                )
+                raise MaconomyGeneralJournalServiceError(
+                    f"Failed to fetch Maconomy accounts: {response.text}",
+                    status_code=response.status_code,
+                )
+
+            res_json = response.json()
+            records = (
+                res_json.get("panes", {})
+                .get("filter", {})
+                .get("records", [])
+            )
+
+            valid_accounts: set[str] = set()
+            for rec in records:
+                data = rec.get("data", {})
+                acc = str(data.get("accountnumber") or "").strip()
+                is_blocked = bool(data.get("blocked", False))
+                if acc and not is_blocked:
+                    valid_accounts.add(acc)
+
+            LOGGER.info("Fetched %d active accounts from Maconomy Chart of Accounts", len(valid_accounts))
+            return valid_accounts
+
+        except httpx.HTTPError as exc:
+            LOGGER.error("Network error fetching Maconomy accounts: %s", exc)
+            raise MaconomyGeneralJournalServiceError(
+                f"Network error fetching Maconomy accounts: {exc}"
+            ) from exc
+        finally:
+            if should_close:
+                await client.aclose()
 
     # -------------------------------------------------------------------------
     # Step 1: Create Container Instance
@@ -354,6 +424,7 @@ class MaconomyGeneralJournalService:
             raise MaconomyGeneralJournalServiceError(
                 f"Failed to initialize journal line: {response.text}",
                 status_code=response.status_code,
+                concurrency_token=response.headers.get("Maconomy-Concurrency-Control"),
             )
 
         new_concurrency = self._get_concurrency_token(response)
@@ -402,6 +473,7 @@ class MaconomyGeneralJournalService:
             raise MaconomyGeneralJournalServiceError(
                 f"Failed to submit journal line: {response.text}",
                 status_code=response.status_code,
+                concurrency_token=response.headers.get("Maconomy-Concurrency-Control"),
             )
 
         new_concurrency = self._get_concurrency_token(response)
@@ -459,27 +531,48 @@ class MaconomyGeneralJournalService:
                 container_name=container_name,
             )
 
-            # Submit each line
+            # Submit each line — continue on per-line failure, collect results
             submitted_lines: list[dict[str, Any]] = []
-            for line in lines:
-                _, concurrency_token = await self.initialize_journal_table_line(
-                    client=client,
-                    reconnect_token=reconnect_token,
-                    instance_id=instance_id,
-                    concurrency_token=concurrency_token,
-                    row="end",
-                    container_name=container_name,
-                )
+            failed_lines: list[dict[str, Any]] = []
 
-                sub_line, concurrency_token = await self.submit_journal_table_line(
-                    client=client,
-                    reconnect_token=reconnect_token,
-                    instance_id=instance_id,
-                    concurrency_token=concurrency_token,
-                    line_data=line,
-                    container_name=container_name,
-                )
-                submitted_lines.append(sub_line)
+            for line in lines:
+                account = line.get("accountnumber", "UNKNOWN")
+                try:
+                    _, concurrency_token = await self.initialize_journal_table_line(
+                        client=client,
+                        reconnect_token=reconnect_token,
+                        instance_id=instance_id,
+                        concurrency_token=concurrency_token,
+                        row="end",
+                        container_name=container_name,
+                    )
+
+                    sub_line, concurrency_token = await self.submit_journal_table_line(
+                        client=client,
+                        reconnect_token=reconnect_token,
+                        instance_id=instance_id,
+                        concurrency_token=concurrency_token,
+                        line_data=line,
+                        container_name=container_name,
+                    )
+                    submitted_lines.append(sub_line)
+                    LOGGER.info("Journal line submitted for account %s", account)
+
+                except MaconomyGeneralJournalServiceError as line_exc:
+                    LOGGER.error(
+                        "Skipping journal line for account %s — Maconomy error: %s",
+                        account,
+                        line_exc,
+                    )
+                    failed_lines.append({
+                        "accountnumber": account,
+                        "line": line,
+                        "error": str(line_exc),
+                        "status_code": getattr(line_exc, "status_code", None),
+                    })
+                    # Keep latest concurrency token if Maconomy sent one back
+                    if getattr(line_exc, "concurrency_token", None):
+                        concurrency_token = line_exc.concurrency_token
 
             # Step 5: Save/Commit the Journal Card with all lines attached
             save_card_url = (
@@ -521,5 +614,7 @@ class MaconomyGeneralJournalService:
                 "card": submitted_card,
                 "linesCount": len(submitted_lines),
                 "lines": submitted_lines,
+                "failedLines": failed_lines,
+                "failedLinesCount": len(failed_lines),
             }
 
