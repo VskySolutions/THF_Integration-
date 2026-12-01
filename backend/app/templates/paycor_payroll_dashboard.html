@@ -169,7 +169,7 @@
                             <span class="text-muted small">&mdash;</span>
                             {% endif %}
                         </td>
-                        <td><span class="badge {{ 'text-bg-primary' if log.action.value == 'CREATE_JOURNAL' else 'text-bg-secondary' }}">{{ log.action.value | replace('_', ' ') | title }}</span></td>
+                        <td><span class="badge {{ 'text-bg-primary' if log.action.value == 'CREATE' else 'text-bg-secondary' }}">{{ log.action.value | replace('_', ' ') | title }}</span></td>
                         <td>
                             {% if log.status.value == 'SUCCESS' %}
                             <span class="badge text-bg-success">Success</span>

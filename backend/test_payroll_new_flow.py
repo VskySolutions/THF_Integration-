@@ -28,7 +28,6 @@ from app.features.paycor_payroll_integration.constants import (
 )
 from app.features.paycor_payroll_integration.mappers.payroll_journal_mapper import (
     extract_department_and_entity,
-    group_gl_records_by_account,
     group_gl_records_by_account_and_department,
     map_paycor_gl_to_maconomy_card,
     normalize_account_number,

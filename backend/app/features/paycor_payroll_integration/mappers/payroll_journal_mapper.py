@@ -1,7 +1,8 @@
 """Mappers for Paycor Payroll data to Maconomy General Journal format."""
 
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from app.features.paycor_payroll_integration.constants import (
     DEFAULT_COMPANY_NUMBER,
@@ -11,15 +12,18 @@ from app.features.paycor_payroll_integration.constants import (
     DEPARTMENT_TO_ENTITY_MAPPING,
 )
 
+# Scheduler runs in America/New_York (e.g., 23:00 ET on 15th/last); using ET prevents UTC next-day rollover.
+_EASTERN_TZ = ZoneInfo("America/New_York")
+
 
 def format_iso_datetime(value: str | datetime | None = None) -> str:
     """Format a date/datetime into Paycor's required ISO-8601 format (YYYY-MM-DDTHH:MM:SS).
     If no date is provided:
-      - When running on or before the 15th: defaults to the 1st of the current month (YYYY-MM-01T00:00:00)
-      - When running after the 15th (last day): defaults to the 16th of the current month (YYYY-MM-16T00:00:00)
+      - When running on or before the 15th (ET): defaults to the 1st of the current month (YYYY-MM-01T00:00:00)
+      - When running after the 15th (ET): defaults to the 16th of the current month (YYYY-MM-16T00:00:00)
     """
     if not value:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(_EASTERN_TZ)
         start_day = 1 if now.day <= 15 else 16
         period_start = now.replace(day=start_day, hour=0, minute=0, second=0, microsecond=0)
         return period_start.strftime("%Y-%m-%dT00:00:00")
@@ -117,25 +121,6 @@ def group_gl_records_by_account_and_department(
     return grouped
 
 
-def group_gl_records_by_account(
-    records: list[dict[str, Any]],
-) -> dict[str, list[dict[str, Any]]]:
-    """Group Paycor General Ledger records by normalized accountNumber."""
-    grouped: dict[str, list[dict[str, Any]]] = {}
-
-    for record in records:
-        acc = (
-            record.get("accountNumber")
-            or record.get("account_number")
-            or record.get("account")
-            or record.get("glAccount")
-        )
-        acc_key = normalize_account_number(acc)
-        grouped.setdefault(acc_key, []).append(record)
-
-    return grouped
-
-
 def summarize_account_gl_records(
     account_number: str,
     records: list[dict[str, Any]],
@@ -169,7 +154,7 @@ def summarize_account_gl_records(
                 entry_date = str(d).split("T")[0]
 
     if not entry_date:
-        raw_fallback = default_entry_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        raw_fallback = default_entry_date or datetime.now(_EASTERN_TZ).strftime("%Y-%m-%d")
         entry_date = str(raw_fallback).split("T")[0].strip()
     elif "T" in str(entry_date):
         entry_date = str(entry_date).split("T")[0]
@@ -217,7 +202,7 @@ def map_paycor_gl_to_maconomy_card(
 ) -> dict[str, Any]:
     """Map Paycor payroll run details to Maconomy General Journal card header."""
     # Maconomy expects postingdate as YYYY-MM-DD only — strip time portion if present
-    raw_date = transaction_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    raw_date = transaction_date or datetime.now(_EASTERN_TZ).strftime("%Y-%m-%d")
     date_val = str(raw_date).split("T")[0].strip()
     desc = description or f"Paycor Payroll Summary - {date_val}"
 
