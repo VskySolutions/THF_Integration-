@@ -5,11 +5,13 @@ from typing import Any
 
 SOCIAL_INVITE_PROPERTY = "client_social_invite"
 FINREP_INVITE_PROPERTY = "invite_to_finrep"
-INDUSTRY_PROPERTY = "custom_thf_industry"
+THF_SERVICE_EDUCATION_PROPERTY = "thf_service_education"
+THF_OFFICE_PROPERTY = "thf_office"
 
 SOCIAL_INVITE_VALUE = "Tax Event"
 FINREP_INVITE_VALUE = "FINREP Conference"
-INDUSTRY_VALUES = ("Tax", "Audit-Insurance", "Audit-NFP", "CAS")
+THF_SERVICE_EDUCATION_VALUES = ("Tax", "Audit-Insurance", "Audit-NFP", "CAS", "GCS")
+THF_OFFICE_VALUES = ("Lakeland", "Dade City", "Panama City-Bay County", "Tallahassee", "TAMPA")
 
 
 def _normalize(value: str) -> str:
@@ -32,5 +34,7 @@ class JobText20Mapper:
         return {
             SOCIAL_INVITE_PROPERTY: pick(SOCIAL_INVITE_VALUE),
             FINREP_INVITE_PROPERTY: pick(FINREP_INVITE_VALUE),
-            INDUSTRY_PROPERTY: ",".join(filter(None, map(pick, INDUSTRY_VALUES))),
+            # HubSpot multi-select checkboxes take semicolon-separated values.
+            THF_SERVICE_EDUCATION_PROPERTY: ";".join(filter(None, map(pick, THF_SERVICE_EDUCATION_VALUES))),
+            THF_OFFICE_PROPERTY: ";".join(filter(None, map(pick, THF_OFFICE_VALUES))),
         }

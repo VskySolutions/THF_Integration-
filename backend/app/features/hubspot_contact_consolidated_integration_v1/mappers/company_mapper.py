@@ -1,7 +1,7 @@
 """Map Maconomy Customer Cards to HubSpot Company batch inputs."""
 
 from typing import Any
-
+from ..constants import _get_country_state_info
 
 COMPANY_FIELD_MAPPING: dict[str, str] = {
     "customernumber": "maconomy_customer_number",
@@ -55,6 +55,15 @@ class CompanyMapper:
                 value = customer.get(maconomy_field)
                 text = str(value).strip() if value is not None else ""
                 if text:
+                    if maconomy_field == "country":
+                        state, state_code, country, country_code = _get_country_state_info(
+                            maconomy_country=text
+                        )
+                        properties["country"] = country
+                        properties["state"] = state
+                        properties["hs_country_code"] = country_code
+                        properties["hs_state_code"] = state_code
+                        continue
                     properties[hubspot_property] = text
 
             specification1_name = str(
@@ -63,13 +72,13 @@ class CompanyMapper:
             specification1_description = str(
                 specification1_descriptions.get(specification1_name) or ""
             ).strip()
-            industry: str | None = (
-                HUBSPOT_INDUSTRY_BY_SPECIFICATION1_DESCRIPTION.get(
-                    specification1_description
-                )
-            )
-            if industry is not None:
-                properties["industry"] = industry
+            # industry: str | None = (
+            #     HUBSPOT_INDUSTRY_BY_SPECIFICATION1_DESCRIPTION.get(
+            #         specification1_description
+            #     )
+            # )
+            if specification1_description is not None:
+                properties["industry"] = specification1_description.replace(" ","_").upper().strip()
 
             specification6_name = str(
                 customer.get("specification6name") or ""
