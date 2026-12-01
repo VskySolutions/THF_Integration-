@@ -23,7 +23,7 @@ async def create_integration_log(
     action: IntegrationAction,
     message: str | None = None,
     paycor_planner_id: str | None = None,
-    department: str | None = None,
+    account_number: str | None = None,
     journal_mapping_log: PaycorPayrollJournalMappingLog | None = None,
 ) -> PaycorPayrollIntegrationLog:
     """Persist an audit log entry for a payroll synchronization event."""
@@ -32,7 +32,7 @@ async def create_integration_log(
             journal_mapping_log.id if journal_mapping_log else None
         ),
         paycor_planner_id=paycor_planner_id,
-        department=department,
+        account_number=account_number,
         instance=settings.app_env,
         base_url=settings.maconomy_url,
         status=status,
@@ -44,4 +44,3 @@ async def create_integration_log(
     await session.commit()
     await session.refresh(log_entry)
     return log_entry
-
