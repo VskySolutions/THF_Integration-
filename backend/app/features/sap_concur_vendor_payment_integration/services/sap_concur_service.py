@@ -162,6 +162,7 @@ class SAPConcurVendorPaymentService:
         today = datetime.now().date()
         url = f"{self.base_url}/invoice/payment-confirmation/v4/payments"
         params = {
+            "paymentStatus": "PAID",
             "invoiceFromDate": (today - timedelta(days=1)).isoformat(),
             "invoiceToDate": (today + timedelta(days=1)).isoformat(),
             "limit": 500,

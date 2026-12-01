@@ -365,3 +365,214 @@ class MaconomyVendorPaymentService:
         created.raise_for_status()
         return self._get_concurrency_token(created)
 
+
+    async def get_vendor_invoice(
+        self,
+        client: httpx.AsyncClient,
+        reconnect_token: str,
+        instance_url: str,
+        concurrency_token: str,
+        invoice_number: str,
+    ) -> dict[str, Any] | None:
+        """Return the first approved, posted invoice matching the invoice number."""
+        invoice_number = invoice_number.strip()
+        if not invoice_number:
+            raise MaconomyVendorPaymentServiceError("Invoice number is required")
+
+        escaped_invoice_number = invoice_number.replace("'", "''")
+        shortname = quote(self.settings.maconomy_shortname, safe="")
+        url = (
+            f"{self.settings.maconomy_url}/maconomy-api/containers/"
+            f"{shortname}/showvendorinvoices/filter"
+        )
+        payload = {
+            "restriction": (
+                f"invoicenumber = '{escaped_invoice_number}' "
+                "and Approved = true and posted = true"
+            ),
+            "fields": [
+                "entrydate",
+                "entrytext",
+                "invoicenumber",
+                "journalnumber",
+                "linenumber",
+                "name1",
+                "remark5",
+                "transactionnumber",
+                "vendornumber",
+            ],
+        }
+
+        try:
+            response = await client.post(
+                url,
+                headers=self._container_headers(reconnect_token),
+                json=payload,
+            )
+            response.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise MaconomyVendorPaymentServiceError(
+                f"Failed to retrieve vendor invoice: {exc}"
+            ) from exc
+
+        try:
+            records = response.json()["panes"]["filter"]["records"]
+            if not isinstance(records, list):
+                raise TypeError("Expected a list of vendor invoice records")
+            if not records:
+                return None
+
+            invoice = records[0]["data"]
+            if not isinstance(invoice, dict):
+                raise TypeError("Expected a vendor invoice data object")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise MaconomyVendorPaymentServiceError(
+                "Invalid Maconomy vendor invoice response"
+            ) from exc
+
+        return invoice
+
+
+    async def get_vendor_payments_from_maconomy(
+        self,
+        client: httpx.AsyncClient,
+        reconnect_token: str,
+        payment_ids: list[str],
+    ) -> list[dict[str, Any]]:
+        """Return posted journal line records matching the supplied payment IDs."""
+        trimmed_ids = (payment_id.strip() for payment_id in payment_ids)
+        unique_ids = list(
+            dict.fromkeys(payment_id for payment_id in trimmed_ids if payment_id)
+        )
+        if not unique_ids:
+            return []
+
+        shortname = quote(self.settings.maconomy_shortname, safe="")
+        url = (
+            f"{self.settings.maconomy_url}/maconomy-api/containers/"
+            f"{shortname}/showgeneraljournallines/filter"
+        )
+        headers = self._container_headers(reconnect_token)
+        fields = [
+            "accountnumber",
+            "accounttext",
+            "activitynumber",
+            "amountcurrency",
+            "companynumber",
+            "creditbase",
+            "currency",
+            "debitbase",
+            "employeenumber",
+            "entrydate",
+            "entrytext",
+            "instancekey",
+            "invoicenumber",
+            "remark5",
+            "jobnumber",
+            "journalnumber",
+            "linenumber",
+            "localaccountnumber",
+            "taskname",
+            "transactionnumber",
+            "transactiontype",
+            "typeofentry",
+            "vendorinvoicenumber",
+        ]
+        batch_size = 50
+        limit = 500
+        matching_records: list[dict[str, Any]] = []
+
+        for start in range(0, len(unique_ids), batch_size):
+            batch = unique_ids[start : start + batch_size]
+            escaped_ids = (payment_id.replace("'", "''") for payment_id in batch)
+            clauses = " or ".join(
+                f"remark5 = '{payment_id}'" for payment_id in escaped_ids
+            )
+            restriction = f"({clauses}) and posted = true"
+            offset = 0
+
+            while True:
+                try:
+                    response = await client.post(
+                        url,
+                        headers=headers,
+                        json={
+                            "restriction": restriction,
+                            "fields": fields,
+                            "limit": limit,
+                            "offset": offset,
+                        },
+                    )
+                    response.raise_for_status()
+                except httpx.HTTPError as exc:
+                    raise MaconomyVendorPaymentServiceError(
+                        f"Failed to retrieve Maconomy vendor payments: {exc}"
+                    ) from exc
+
+                try:
+                    pane = response.json()["panes"]["filter"]
+                    records = pane["records"]
+                    row_count = pane["meta"]["rowCount"]
+                    row_offset = pane["meta"]["rowOffset"]
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise MaconomyVendorPaymentServiceError(
+                        "Invalid Maconomy vendor payment response"
+                    ) from exc
+
+                if (
+                    not isinstance(records, list)
+                    or type(row_count) is not int
+                    or row_count != len(records)
+                    or row_count > limit
+                    or type(row_offset) is not int
+                    or row_offset != offset
+                    or any(
+                        not isinstance(record, dict)
+                        or not isinstance(record.get("data"), dict)
+                        for record in records
+                    )
+                ):
+                    raise MaconomyVendorPaymentServiceError(
+                        "Invalid Maconomy vendor payment response"
+                    )
+
+                matching_records.extend(records)
+                if row_count < limit:
+                    break
+                offset += row_count
+
+        return matching_records
+
+
+    async def post_general_journal(
+        self,
+        client: httpx.AsyncClient,
+        reconnect_token: str,
+        concurrency_token: str,
+        instance_id: str,
+    ) -> None:
+        shortname = quote(self.settings.maconomy_shortname, safe="")
+        url = (
+            f"{self.settings.maconomy_url}/maconomy-api/containers/"
+            f"{shortname}/generaljournal/instances/{instance_id}"
+            "/data/panes/card/0/action;name=post"
+        )
+        headers = self._container_headers(reconnect_token)
+        headers["Maconomy-Concurrency-Control"] = concurrency_token
+        try:
+            response = await client.post(
+                url,
+                headers=headers,
+                json={
+                    "limit": 100,
+                    "offset": 0,
+                },
+            )
+            response.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise MaconomyVendorPaymentServiceError(
+                f"Failed to post Maconomy general journal: {exc}"
+            ) from exc
+
+
+
