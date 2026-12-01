@@ -1,4 +1,4 @@
-"""Apply job-derived CSE and market after Company and Contact synchronization."""
+"""Apply job-derived CSE, market and text20 after Company and Contact synchronization."""
 
 from typing import Any
 
@@ -11,6 +11,9 @@ from app.features.hubspot_contact_consolidated_integration_v1.mappers.job_cse_ma
 )
 from app.features.hubspot_contact_consolidated_integration_v1.services.job_hubspot_service import (
     JobHubSpotService,
+)
+from app.features.hubspot_contact_consolidated_integration_v1.services.job_text20_service import (
+    JobText20Service,
 )
 from app.features.hubspot_contact_consolidated_integration_v1.services.maconomy_job_service import (
     MaconomyJobService,
@@ -46,6 +49,21 @@ class JobEnrichmentService:
         customer_numbers: set[str],
         *,
         include_recent_jobs: bool,
+        text20_extra_customers: set[str] | None = None,
+    ) -> dict[str, Any]:
+        result = await self._run_cse_market(customer_numbers, include_recent_jobs)
+        text20 = await JobText20Service(self._maconomy, self._hubspot).run(
+            customer_numbers | (text20_extra_customers or set())
+        )
+        errors = text20.pop("errors")
+        result["text20"] = text20
+        result["errors"].extend(errors)
+        if errors:
+            result["status"] = "partial_success"
+        return result
+
+    async def _run_cse_market(
+        self, customer_numbers: set[str], include_recent_jobs: bool
     ) -> dict[str, Any]:
         try:
             return await self._run(customer_numbers, include_recent_jobs)

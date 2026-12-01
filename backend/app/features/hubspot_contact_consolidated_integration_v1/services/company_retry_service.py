@@ -266,7 +266,15 @@ class CompanyRetryService:
             self._stage = "job_cse_market_enrichment"
             job_enrichment_result = await JobEnrichmentService(
                 MaconomyJobService(maconomy), JobHubSpotService(client)
-            ).run({number}, include_recent_jobs=False)
+            ).run(
+                {number},
+                include_recent_jobs=False,
+                text20_extra_customers=set(
+                    contact_result["associations"][
+                        "parent_company_recovery"
+                    ]["confirmed_ids"]
+                ),
+            )
 
         partial = bool(
             contact_result["errors"]

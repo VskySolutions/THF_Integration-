@@ -54,7 +54,7 @@ class PaycorPayrollIntegrationLog(Base):
         nullable=True,
     )
 
-    department: Mapped[str | None] = mapped_column(
+    account_number: Mapped[str | None] = mapped_column(
         Text,
         nullable=True,
     )
@@ -102,4 +102,3 @@ class PaycorPayrollIntegrationLog(Base):
     ] = relationship(
         back_populates="integration_logs",
     )
-

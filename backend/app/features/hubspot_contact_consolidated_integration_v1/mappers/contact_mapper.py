@@ -1,7 +1,7 @@
 """Map selected Maconomy master Contact Persons to HubSpot Contacts."""
 
 from typing import Any
-
+from ..constants import _get_country_state_info
 
 CONTACT_FIELD_MAPPING: dict[str, str] = {
     "contactpersonnumber": "maconomy__contact_person_number",
@@ -66,6 +66,15 @@ class ContactMapper:
             for maconomy_field, hubspot_property in CONTACT_FIELD_MAPPING.items():
                 value = master.get(maconomy_field)
                 text = str(value).strip() if value is not None else ""
+                if maconomy_field == "country":
+                    state, state_code, country, country_code = _get_country_state_info(
+                        maconomy_country=text
+                    )
+                    properties["country"] = country
+                    properties["state"] = state
+                    properties["hs_country_region_code"] = country_code
+                    properties["hs_state_code"] = state_code
+                    continue
                 properties[hubspot_property] = text
             whos_pd = ContactMapper._whos_pd(master)
             if whos_pd:
