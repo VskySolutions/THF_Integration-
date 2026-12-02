@@ -1,48 +1,29 @@
 """Mappers for Paycor Payroll data to Maconomy General Journal format."""
 
-import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from app.features.paycor_payroll_integration.constants import (
     DEFAULT_COMPANY_NUMBER,
-    DEFAULT_GL_ACCOUNT_NUMBER,
+    DEFAULT_ENTITY_NAME,
     DEFAULT_TRANSACTION_TYPE,
     DEFAULT_TYPE_OF_ENTRY,
-    DEPARTMENT_ENTITY_CODE_MAP,
-    LOCATION_NAME_TO_SHORTFORM,
+    DEPARTMENT_TO_ENTITY_MAPPING,
 )
 
-
-def resolve_entity_code(department_description: str | None) -> str:
-    """Map Paycor departmentDescription to Maconomy Entity Code."""
-    if not department_description or not str(department_description).strip():
-        return DEPARTMENT_ENTITY_CODE_MAP["DEFAULT"]
-
-    text = str(department_description).strip().upper()
-
-    if re.search(r"\bASSURANCE\b", text):
-        return DEPARTMENT_ENTITY_CODE_MAP["ASSURANCE"]
-    if re.search(r"\bTAX(ES)?\b", text):
-        return DEPARTMENT_ENTITY_CODE_MAP["TAX"]
-    if re.search(r"\bADMIN(ISTRATION)?\b", text):
-        return DEPARTMENT_ENTITY_CODE_MAP["ADMIN"]
-    if re.search(r"\bGCS\b", text):
-        return DEPARTMENT_ENTITY_CODE_MAP["GCS"]
-    if re.search(r"\bCAS\b", text):
-        return DEPARTMENT_ENTITY_CODE_MAP["CAS"]
-
-    return DEPARTMENT_ENTITY_CODE_MAP["DEFAULT"]
+# Scheduler runs in America/New_York (e.g., 23:00 ET on 15th/last); using ET prevents UTC next-day rollover.
+_EASTERN_TZ = ZoneInfo("America/New_York")
 
 
 def format_iso_datetime(value: str | datetime | None = None) -> str:
     """Format a date/datetime into Paycor's required ISO-8601 format (YYYY-MM-DDTHH:MM:SS).
     If no date is provided:
-      - When running on or before the 15th: defaults to the 1st of the current month (YYYY-MM-01T00:00:00)
-      - When running after the 15th (last day): defaults to the 16th of the current month (YYYY-MM-16T00:00:00)
+      - When running on or before the 15th (ET): defaults to the 1st of the current month (YYYY-MM-01T00:00:00)
+      - When running after the 15th (ET): defaults to the 16th of the current month (YYYY-MM-16T00:00:00)
     """
     if not value:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(_EASTERN_TZ)
         start_day = 1 if now.day <= 15 else 16
         period_start = now.replace(day=start_day, hour=0, minute=0, second=0, microsecond=0)
         return period_start.strftime("%Y-%m-%dT00:00:00")
@@ -60,106 +41,170 @@ def format_iso_datetime(value: str | datetime | None = None) -> str:
     return str_val
 
 
-def extract_work_location(
-    record: dict[str, Any],
-    work_location_map: dict[str, str] | None = None,
-    employee_id_map: dict[str, str] | None = None,
-) -> str:
-    """Extract and resolve the work location shortform code for a Paycor GL record.
-    Falls back to '-' (LOCATION_NAME_TO_SHORTFORM['Default']) if unresolved.
-    """
-    default_loc = LOCATION_NAME_TO_SHORTFORM.get("Default", "-")
-    if not work_location_map:
-        return default_loc
+def normalize_account_number(raw_account: str | None) -> str:
+    """Normalize account number by extracting the prefix before the first dash.
 
-    # 1. Try departmentId/departmentID lookup
-    dept_id = (
-        record.get("departmentId")
-        or record.get("departmentID")
-        or record.get("department_id")
+    Rules:
+      - '2019-12' -> '2019'
+      - '5071-10-100' -> '5071'
+      - '2019' (already single without dash) -> '2019' (kept as is)
+      - None or empty -> 'UNASSIGNED'
+    """
+    if not raw_account or not str(raw_account).strip():
+        return "UNASSIGNED"
+    cleaned = str(raw_account).strip()
+    if "-" in cleaned:
+        return cleaned.split("-")[0].strip()
+    return cleaned
+
+
+def extract_department_and_entity(record: dict[str, Any]) -> tuple[str, str]:
+    """Extract department description from record and map to Maconomy Entity code.
+
+    Returns:
+        tuple[department_description, entity_code]
+        - department_description: string for Maconomy line entrytext
+        - entity_code: dimension code ("1", "2", "3", "4", "5", or "-" default)
+    """
+    raw_dept = (
+        record.get("departmentDescription")
+        or record.get("department_description")
         or record.get("department")
-        or record.get("id")
+        or record.get("departmentName")
+        or record.get("departmentTitle")
     )
-    if dept_id:
-        loc = work_location_map.get(str(dept_id).strip())
-        if loc:
-            return loc
-
-    # 2. Try employeeNumber lookup
-    emp_number = record.get("employeeNumber") or ""
-    if not emp_number and employee_id_map:
-        emp_id = (
-            record.get("employeeId")
-            or record.get("employeeID")
-            or record.get("id")
+    if not raw_dept or not str(raw_dept).strip():
+        fallback_desc = (
+            record.get("description")
+            or record.get("accountDescription")
+            or "Default"
         )
-        if emp_id:
-            emp_number = employee_id_map.get(str(emp_id).strip(), "")
+        return str(fallback_desc).strip(), DEFAULT_ENTITY_NAME
 
-    str_emp_number = str(emp_number).strip() if emp_number else ""
-    if str_emp_number:
-        loc = work_location_map.get(str_emp_number)
-        if loc:
-            return loc
+    dept_str = str(raw_dept).strip()
+    dept_lower = dept_str.lower()
 
-    return default_loc
+    # Match department keywords to entity dimension code (e.g. assurance -> 1, tax -> 2, admin -> 3, gcs -> 4, cas -> 5)
+    matched_entity = DEFAULT_ENTITY_NAME
+    for keyword, code in DEPARTMENT_TO_ENTITY_MAPPING.items():
+        if keyword in dept_lower:
+            matched_entity = code
+            break
+
+    # If keyword didn't match directly, check if it starts with a known code like "1 - Assurance", "2 - TAX"
+    if matched_entity == DEFAULT_ENTITY_NAME:
+        prefix = dept_str.split("-")[0].strip().split()[0].strip()
+        if prefix in DEPARTMENT_TO_ENTITY_MAPPING.values():
+            matched_entity = prefix
+
+    return dept_str, matched_entity
 
 
-def group_gl_records_by_department(
+def group_gl_records_by_account_and_department(
     records: list[dict[str, Any]],
-    work_location_map: dict[str, str] | None = None,
-    employee_id_map: dict[str, str] | None = None,
-) -> dict[tuple[str, str], list[dict[str, Any]]]:
-    """Group Paycor GL records by (departmentDescription, workLocation).
-    Returns a dict with tuple key: (department_name, work_location_shortform).
-    """
-    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    default_loc = LOCATION_NAME_TO_SHORTFORM.get("Default", "-")
+) -> dict[tuple[str, str, str], list[dict[str, Any]]]:
+    """Group Paycor General Ledger records by (normalized accountNumber, departmentDescription, entityCode)."""
+    grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
 
     for record in records:
-        dept = (
-            record.get("departmentDescription")
-            or record.get("department_description")
-            or record.get("department")
+        acc = (
+            record.get("accountNumber")
+            or record.get("account_number")
+            or record.get("account")
+            or record.get("glAccount")
         )
-        dept_key = str(dept).strip() if dept and str(dept).strip() else "UNASSIGNED"
-        loc_key = extract_work_location(
-            record=record,
-            work_location_map=work_location_map,
-            employee_id_map=employee_id_map,
-        ) or default_loc
-
-        composite_key = (dept_key, loc_key)
-        grouped.setdefault(composite_key, []).append(record)
+        acc_key = normalize_account_number(acc)
+        dept_desc, entity_code = extract_department_and_entity(record)
+        group_key = (acc_key, dept_desc, entity_code)
+        grouped.setdefault(group_key, []).append(record)
 
     return grouped
 
 
+def summarize_account_gl_records(
+    account_number: str,
+    records: list[dict[str, Any]],
+    default_entry_date: str | None = None,
+    department_description: str | None = None,
+    entity_name: str | None = None,
+) -> dict[str, Any] | None:
+    """Summarize all Paycor GL records for a single account and department into one journal line.
+
+    Calculates Net = Total Debits - Total Credits.
+      - If Net > 0: debitbase = Net, creditbase = 0.0
+      - If Net < 0: debitbase = 0.0, creditbase = abs(Net)
+      - If Net == 0.0: returns None (line suppressed to prevent Maconomy zero-dollar error).
+    """
+    total_net = 0.0
+    entry_date: str | None = None
+
+    for record in records:
+        raw_debit = float(record.get("debitAmount") or 0.0)
+        raw_credit = float(record.get("creditAmount") or 0.0)
+        raw_amount = record.get("amount")
+
+        if raw_amount is not None and raw_debit == 0.0 and raw_credit == 0.0:
+            total_net += float(raw_amount)
+        else:
+            total_net += (raw_debit - raw_credit)
+
+        if not entry_date:
+            d = record.get("checkDate") or record.get("entryDate")
+            if d:
+                entry_date = str(d).split("T")[0]
+
+    if not entry_date:
+        raw_fallback = default_entry_date or datetime.now(_EASTERN_TZ).strftime("%Y-%m-%d")
+        entry_date = str(raw_fallback).split("T")[0].strip()
+    elif "T" in str(entry_date):
+        entry_date = str(entry_date).split("T")[0]
+
+    total_net = round(total_net, 2)
+    if total_net == 0.0:
+        return None
+
+    if total_net > 0:
+        debit_val = total_net
+        credit_val = 0.0
+    else:
+        debit_val = 0.0
+        credit_val = abs(total_net)
+
+    # Maconomy line description ('entrytext'): use department description if available, else account description
+    if department_description and department_description.strip():
+        line_desc = department_description.strip()
+    else:
+        line_desc = (
+            records[0].get("description")
+            or records[0].get("accountDescription")
+            or f"Payroll Summary - {account_number}"
+        )
+
+    # Entity dimension code
+    final_entity = entity_name or DEFAULT_ENTITY_NAME
+
+    return {
+        "accountnumber": account_number,
+        "debitbase": debit_val,
+        "creditbase": credit_val,
+        "entrydate": entry_date,
+        "entrytext": str(line_desc).strip()[:100],
+        "typeofentry": DEFAULT_TYPE_OF_ENTRY,
+        "entityname": final_entity,
+    }
+
+
 def map_paycor_gl_to_maconomy_card(
     planner_id: str,
-    group_id: str | None = None,
-    run_type: str | None = None,
     company_number: str = DEFAULT_COMPANY_NUMBER,
     transaction_date: str | None = None,
     description: str | None = None,
-    department_description: str | None = None,
-    work_location: str | None = None,
 ) -> dict[str, Any]:
     """Map Paycor payroll run details to Maconomy General Journal card header."""
-    dept_label = (department_description or "").strip()
-    loc_label = (work_location or LOCATION_NAME_TO_SHORTFORM.get("Default", "-")).strip()
-    
-    # Header remark1 displays exact: "TAX - Chicago" (or "TAX - -")
-    if description:
-        desc = description
-    elif dept_label and loc_label:
-        desc = f"{dept_label} - {loc_label}"
-    elif dept_label:
-        desc = dept_label
-    else:
-        desc = f"Paycor Sync - {planner_id}"
-
-    date_val = transaction_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    # Maconomy expects postingdate as YYYY-MM-DD only — strip time portion if present
+    raw_date = transaction_date or datetime.now(_EASTERN_TZ).strftime("%Y-%m-%d")
+    date_val = str(raw_date).split("T")[0].strip()
+    desc = description or f"Paycor Payroll Summary - {date_val}"
 
     return {
         "companynumber": company_number,
@@ -168,99 +213,4 @@ def map_paycor_gl_to_maconomy_card(
         "remark1": desc[:100],
         "postingdate": date_val,
         "defaulttransactiontype": DEFAULT_TRANSACTION_TYPE,
-        "entityname": resolve_entity_code(department_description),
     }
-
-
-def map_paycor_gl_record_to_maconomy_line(
-    record: dict[str, Any],
-    default_entry_date: str | None = None,
-    employee_id_map: dict[str, str] | None = None,
-    department_description: str | None = None,
-    work_location_map: dict[str, str] | None = None,
-) -> dict[str, Any]:
-    """Map a single Paycor General Ledger line item to a Maconomy journal table line."""
-    account_number = DEFAULT_GL_ACCOUNT_NUMBER
-
-    # Extract raw amounts (supports debitAmount/creditAmount or signed amount)
-    raw_debit = float(record.get("debitAmount") or 0.0)
-    raw_credit = float(record.get("creditAmount") or 0.0)
-    raw_amount = record.get("amount")
-
-    # Handle negative amounts: Maconomy rejects negative debitbase or creditbase.
-    # In accounting, a negative debit becomes a credit; a negative credit becomes a debit.
-    if raw_amount is not None and raw_debit == 0.0 and raw_credit == 0.0:
-        val = float(raw_amount)
-        if val >= 0:
-            debit_val = val
-            credit_val = 0.0
-        else:
-            debit_val = 0.0
-            credit_val = abs(val)
-    else:
-        if raw_debit < 0:
-            debit_val = 0.0
-            credit_val = abs(raw_debit)
-        elif raw_credit < 0:
-            debit_val = abs(raw_credit)
-            credit_val = 0.0
-        else:
-            debit_val = raw_debit
-            credit_val = raw_credit
-
-    entry_date = (
-        record.get("checkDate")
-        or record.get("entryDate")
-        or default_entry_date
-        or datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    )
-    if "T" in str(entry_date):
-        entry_date = str(entry_date).split("T")[0]
-
-    dept_desc = (
-        department_description
-        or record.get("departmentDescription")
-        or record.get("department_description")
-        or record.get("department")
-        or ""
-    )
-    entity_code = resolve_entity_code(dept_desc)
-
-    description = (
-        record.get("description")
-        or record.get("memo")
-        or record.get("departmentDescription")
-        or ""
-    )
-    employee_number = record.get("employeeNumber") or ""
-
-    if not employee_number and employee_id_map:
-        emp_id = (
-            record.get("employeeId")
-            or record.get("employeeID")
-            or record.get("id")
-        )
-        if emp_id:
-            employee_number = employee_id_map.get(str(emp_id).strip(), "")
-
-    str_emp_number = str(employee_number).strip() if employee_number else ""
-
-    work_location = extract_work_location(
-        record=record,
-        work_location_map=work_location_map,
-        employee_id_map=employee_id_map,
-    )
-
-    return {
-        "accountnumber": account_number,
-        "debitbase": debit_val,
-        "creditbase": credit_val,
-        "entrydate": entry_date,
-        "entrytext": f"{description} {str_emp_number}".strip()[:100],
-        "entityname": entity_code,
-        "employeenumber": str_emp_number,
-        "typeofentry": DEFAULT_TYPE_OF_ENTRY,
-        "specification4name": work_location,
-    }
-
-
