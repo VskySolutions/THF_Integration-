@@ -99,37 +99,17 @@ def _safe_skip(item: dict[str, Any], entity_type: str) -> dict[str, str]:
     }
 
 
+JOB_TEXT20_COUNTS = (
+    "customers_considered",
+    "jobs_read",
+    "companies_updated",
+    "companies_skipped",
+    "contacts_found",
+    "contacts_updated",
+)
+
+
 def _safe_job_details(raw: dict[str, Any]) -> dict[str, Any]:
-    selected = [
-        {
-            "customer_number": _id(item.get("customer_number")),
-            "job_number": _id(item.get("job_number")),
-            "job_createddate": _code(item.get("job_createddate"), ""),
-            "company_id": _id(item.get("company_id")),
-            "company_updated": item.get("company_updated") is True,
-            "contacts_found": max(0, int(item.get("contacts_found") or 0)),
-            "contacts_updated": max(0, int(item.get("contacts_updated") or 0)),
-            "contact_ids": [
-                number for value in item.get("contact_ids", [])
-                if (number := _id(value))
-            ],
-            "failed_contact_ids": [
-                number for value in item.get("failed_contact_ids", [])
-                if (number := _id(value))
-            ],
-        }
-        for item in raw.get("selected_jobs", [])
-        if isinstance(item, dict)
-    ]
-    skipped = [
-        {
-            "customer_number": _id(item.get("customer_number")),
-            "job_number": _id(item.get("job_number")),
-            "reason": _code(item.get("reason"), "skipped"),
-        }
-        for item in raw.get("groups_skipped", [])
-        if isinstance(item, dict)
-    ]
     errors = [
         {
             **_safe_error({
@@ -150,15 +130,10 @@ def _safe_job_details(raw: dict[str, Any]) -> dict[str, Any]:
     text20 = raw.get("text20") or {}
     return {
         "text20": {
-            key: max(0, int(text20.get(key) or 0))
-            for key in (
-                "customers_considered", "companies_updated", "companies_skipped"
-            )
+            key: max(0, int(text20.get(key) or 0)) for key in JOB_TEXT20_COUNTS
         },
         "jobs_discovered": max(0, int(raw.get("jobs_discovered") or 0)),
         "groups_considered": max(0, int(raw.get("groups_considered") or 0)),
-        "groups_skipped": skipped,
-        "selected_jobs": selected,
         "errors": errors,
     }
 
@@ -352,14 +327,6 @@ def _run_details(result: dict[str, Any]) -> dict[str, Any]:
         "checkpoints_succeeded": len(customer_checkpoints) + len(contact_checkpoints),
         "skipped": len(skipped),
         "failed": len(failed_keys) + len(run_errors),
-        "job_groups_considered": job_details["groups_considered"],
-        "job_groups_skipped": len(job_details["groups_skipped"]),
-        "job_companies_updated": sum(
-            item["company_updated"] for item in job_details["selected_jobs"]
-        ),
-        "job_contacts_updated": sum(
-            item["contacts_updated"] for item in job_details["selected_jobs"]
-        ),
         **{
             f"text20_{key}": value
             for key, value in job_details["text20"].items()
@@ -458,10 +425,10 @@ class V1ConsolidationRunLogger:
             f"links added {row.associations_succeeded}; "
             f"failed {row.failed_count}"
         )
-        if counts.get("job_groups_considered"):
+        if counts.get("text20_customers_considered"):
             row.summary_message += (
-                f"; job CSE/market {counts['job_companies_updated']} Companies, "
-                f"{counts['job_contacts_updated']} Contacts"
+                f"; job fields {counts['text20_companies_updated']} Companies, "
+                f"{counts['text20_contacts_updated']} Contacts"
             )
         row.failure_stage = (
             ",".join(sorted(details["failure_stage_counts"])) or None

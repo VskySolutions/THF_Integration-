@@ -25,11 +25,11 @@ from app.features.hubspot_contact_consolidated_integration_v1.services.hubspot_s
 from app.features.hubspot_contact_consolidated_integration_v1.services.integration_run_log_service import (
     V1ConsolidationRunLogger,
 )
-from app.features.hubspot_contact_consolidated_integration_v1.services.job_enrichment_service import (
-    JobEnrichmentService,
-)
 from app.features.hubspot_contact_consolidated_integration_v1.services.job_hubspot_service import (
     JobHubSpotService,
+)
+from app.features.hubspot_contact_consolidated_integration_v1.services.job_text20_service import (
+    JobText20Service,
 )
 from app.features.hubspot_contact_consolidated_integration_v1.services.maconomy_service import (
     MaconomyService,
@@ -95,9 +95,9 @@ class CompanyRetryService:
             "associations_added": contacts["associations"]["added"],
             "associations_existing": contacts["associations"]["already_present"],
             "contact_checkpoints_written": contacts["checkpoints_written"],
-            "job_groups_selected": len(
-                result.get("job_enrichment", {}).get("selected_jobs", [])
-            ),
+            "job_groups_selected": result.get("job_enrichment", {})
+            .get("text20", {})
+            .get("customers_considered", 0),
         }
 
     async def _run_customer(
@@ -263,17 +263,16 @@ class CompanyRetryService:
                     "upstream_status": exc.upstream_status,
                 })
 
-            self._stage = "job_cse_market_enrichment"
-            job_enrichment_result = await JobEnrichmentService(
+            self._stage = "job_text20_enrichment"
+            job_enrichment_result = await JobText20Service(
                 MaconomyJobService(maconomy), JobHubSpotService(client)
             ).run(
-                {number},
-                include_recent_jobs=False,
-                text20_extra_customers=set(
+                {number}
+                | set(
                     contact_result["associations"][
                         "parent_company_recovery"
                     ]["confirmed_ids"]
-                ),
+                )
             )
 
         partial = bool(

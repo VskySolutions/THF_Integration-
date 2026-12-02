@@ -1,4 +1,4 @@
-"""HubSpot reads and property updates used only by the jobs extension."""
+"""HubSpot reads and property updates used only by the job enrichment phase."""
 
 from typing import Any
 
@@ -106,7 +106,7 @@ class JobHubSpotService(HubSpotService):
                     ],
                     batch_number,
                     path=path,
-                    object_label=f"{object_type} CSE and market",
+                    object_label=f"{object_type} job properties",
                 )
             except HubSpotError as exc:
                 errors.append({

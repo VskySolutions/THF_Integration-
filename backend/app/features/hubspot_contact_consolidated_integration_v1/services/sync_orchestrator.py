@@ -25,11 +25,11 @@ from app.features.hubspot_contact_consolidated_integration_v1.services.hubspot_s
 from app.features.hubspot_contact_consolidated_integration_v1.services.integration_run_log_service import (
     V1ConsolidationRunLogger,
 )
-from app.features.hubspot_contact_consolidated_integration_v1.services.job_enrichment_service import (
-    JobEnrichmentService,
-)
 from app.features.hubspot_contact_consolidated_integration_v1.services.job_hubspot_service import (
     JobHubSpotService,
+)
+from app.features.hubspot_contact_consolidated_integration_v1.services.job_text20_service import (
+    JobText20Service,
 )
 from app.features.hubspot_contact_consolidated_integration_v1.services.maconomy_service import (
     MaconomyService,
@@ -39,6 +39,18 @@ from app.features.hubspot_contact_consolidated_integration_v1.services.maconomy_
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _upserted_master_customers(contact_result: dict[str, Any]) -> set[str]:
+    """Customers of masters upserted this run, so new Contacts get CSE and market."""
+    upserted = set(contact_result.get("master_contact_ids") or {})
+    return {
+        number
+        for group in contact_result.get("groups", [])
+        if group.get("master_contact_person_number") in upserted
+        for number in group.get("parent_customer_numbers", [])
+        if number
+    }
 
 
 class ConsolidatedSyncService:
@@ -64,7 +76,7 @@ class ConsolidatedSyncService:
             request_id, trigger_type, get_settings().maconomy_shortname
         )
         try:
-            result = await self._run_bulk(request_id, trigger_type)
+            result = await self._run_bulk(request_id)
         except Exception as exc:
             await self._run_logger.fail(
                 self._stage, exc.__cause__ or exc, self._progress
@@ -76,7 +88,6 @@ class ConsolidatedSyncService:
     async def _run_bulk(
         self,
         request_id: uuid.UUID,
-        trigger_type: str,
     ) -> dict[str, Any]:
         async with httpx.AsyncClient(timeout=60.0) as client:
             maconomy = MaconomyService(client)
@@ -225,21 +236,21 @@ class ConsolidatedSyncService:
                 specification6_descriptions,
             )
 
-            self._stage = "job_cse_market_enrichment"
-            job_enrichment_result = await JobEnrichmentService(
+            self._stage = "job_text20_enrichment"
+            job_enrichment_result = await JobText20Service(
                 MaconomyJobService(maconomy), JobHubSpotService(client)
             ).run(
                 {
                     str(customer.get("customernumber") or "").strip()
                     for customer in selected_customers
                     if str(customer.get("customernumber") or "").strip()
-                },
-                include_recent_jobs=True,
-                text20_extra_customers=set(
+                }
+                | set(
                     contact_sync_result["associations"][
                         "parent_company_recovery"
                     ]["confirmed_ids"]
-                ),
+                )
+                | _upserted_master_customers(contact_sync_result)
             )
 
         errors_by_source = {

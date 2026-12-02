@@ -12,9 +12,8 @@ COMPANY_FIELD_MAPPING: dict[str, str] = {
     "name2": "address",
     "postaldistrict": "city",
     "name3": "address2",
+    "theaccountmanagername": "cse"
 }
-
-HUBSPOT_INDUSTRY_BY_SPECIFICATION1_DESCRIPTION: dict[str, str] = {}
 
 
 class CompanyMapper:
@@ -72,11 +71,6 @@ class CompanyMapper:
             specification1_description = str(
                 specification1_descriptions.get(specification1_name) or ""
             ).strip()
-            # industry: str | None = (
-            #     HUBSPOT_INDUSTRY_BY_SPECIFICATION1_DESCRIPTION.get(
-            #         specification1_description
-            #     )
-            # )
             if specification1_description is not None:
                 properties["industry"] = specification1_description.replace(" ","_").upper().strip()
 

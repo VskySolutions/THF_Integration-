@@ -1,12 +1,9 @@
-"""Read eligible Maconomy jobs for the job enrichment phases."""
+"""Read Maconomy jobs and Customer cards for the job enrichment phase."""
 
-from datetime import date, timedelta
 from typing import Any
 
 from app.features.hubspot_contact_consolidated_integration_v1.constants import (
-    JOB_CSE_MARKET_FIELDS,
     JOB_TEXT20_FIELDS,
-    SYNC_WINDOW_DAYS,
 )
 from app.features.hubspot_contact_consolidated_integration_v1.exceptions import (
     MaconomyError,
@@ -17,43 +14,25 @@ from app.features.hubspot_contact_consolidated_integration_v1.services.maconomy_
 
 JOB_PAGE_SIZE = 500
 MAX_JOB_RECORDS = 100000
-ELIGIBLE_JOBS = (
-    "closed=false and template=false "
-    "and accountmanagername!='null' and specification4name!='null' "
-    "and accountmanagername!='' and specification4name!=''"
-)
 
 
 class MaconomyJobService:
     def __init__(self, maconomy: MaconomyService) -> None:
         self._maconomy = maconomy
 
-    async def recent_jobs(self) -> list[dict[str, Any]]:
-        start = date.today() - timedelta(days=SYNC_WINDOW_DAYS)
-        end = date.today() + timedelta(days=1)
-        window_start = f"date({start.year},{start.month},{start.day})"
-        window_end = f"date({end.year},{end.month},{end.day})"
-        return await self._read_all(
-            f"{ELIGIBLE_JOBS} and "
-            f"((createddate>={window_start} and createddate<{window_end}) "
-            f"or (changeddate>={window_start} and changeddate<{window_end}))",
-            "job_discovery",
-        )
-
-    async def jobs_for_customers(
+    async def customer_cards(
         self, customer_numbers: set[str]
-    ) -> list[dict[str, Any]]:
-        return await self._read_for_customers(
-            customer_numbers, ELIGIBLE_JOBS, "customer_job_lookup"
-        )
+    ) -> dict[str, dict[str, Any]]:
+        """Read Customer cards (for CSE) without the discovery date window."""
+        return await self._maconomy.get_customers_by_numbers(customer_numbers)
 
     async def all_jobs_for_customers(
         self, customer_numbers: set[str]
     ) -> list[dict[str, Any]]:
-        """Read past (closed) and current engagements, regardless of date."""
+        """Read open, non-template engagements, regardless of date."""
         return await self._read_for_customers(
             customer_numbers,
-            "template=false",
+            "(Template = false) and (not closed)",
             "job_text20_lookup",
             JOB_TEXT20_FIELDS,
         )
@@ -63,7 +42,7 @@ class MaconomyJobService:
         customer_numbers: set[str],
         base_restriction: str,
         stage: str,
-        fields: list[str] = JOB_CSE_MARKET_FIELDS,
+        fields: list[str] = JOB_TEXT20_FIELDS,
     ) -> list[dict[str, Any]]:
         jobs: list[dict[str, Any]] = []
         numbers = sorted(number for number in customer_numbers if number)
@@ -84,7 +63,7 @@ class MaconomyJobService:
         self,
         restriction: str,
         stage: str,
-        fields: list[str] = JOB_CSE_MARKET_FIELDS,
+        fields: list[str] = JOB_TEXT20_FIELDS,
     ) -> list[dict[str, Any]]:
         jobs: list[dict[str, Any]] = []
         offset = 0

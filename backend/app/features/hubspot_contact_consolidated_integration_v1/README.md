@@ -17,11 +17,9 @@ matching v0. It loads Specification 1 and Specification 6 descriptions when
 selected customers have the corresponding names.
 
 The v1 Company mapper creates batch upsert inputs keyed by
-`maconomy_customer_number`. It retains the Specification 1 description lookup,
-but the HubSpot `industry` mapping currently resolves to `None` until verified
-option values are supplied. Unmapped `industry` is omitted from the upsert
-payload. The standard `industry` property is separate from `custom_thf_industry`,
-which the text20 phase below fills. The mapper sends the Specification 6 description directly as
+`maconomy_customer_number`. It sends the Specification 1 description as
+`industry`, upper-cased with spaces replaced by underscores. The standard `industry` property is separate from `thf_service_education`,
+which the job phase below fills. The mapper sends the Specification 6 description directly as
 `line_of_business` when one is available. The HubSpot service sends batches of
 100 using the configured service key, retries HTTP 429 up to three attempts, and
 returns only confirmed Company IDs. The bulk response includes the selected
@@ -85,36 +83,28 @@ phone numbers, addresses, and upstream response messages are not stored in the
 run-log JSON. The monitoring screen's retry button starts the v1 Company flow;
 Contact-only retry will be added separately.
 
-After the existing Company and Contact phases, a separate job enrichment phase
-reads eligible Maconomy jobs that were created or changed yesterday or today.
-It also reads all eligible jobs, regardless of date, for Customers selected by
-the bulk Company flow. Eligible jobs are open, are not templates, and have an
-account manager and Specification 4. The phase selects one job per Customer by
-latest `createddate`; a tie keeps the first encountered job. Customers without
-an eligible job or a HubSpot Company are excluded. It searches HubSpot Contacts
-by `maconomy_customer_number` and updates each matching Contact and the Company:
-`cse` comes from the job's `accountmanagername`, and `market` comes from its
-`specification4name`. The Company upsert no longer maps Customer card
-`theaccountmanagername` to `cse`. A manual Company retry runs the same enrichment
-for that Customer's jobs only.
+CSE comes from the Customer card: the Company upsert maps
+`theaccountmanagername` to `cse`. A blank account manager is not sent, so
+HubSpot keeps its previous value.
 
-A second job phase fills three custom Company properties from the engagement
-field `text20` (comma-separated). It covers Customers selected by the Company
-flow (created or updated) and parent Companies recovered during the run. A job
-change alone does not trigger it. For each Customer it reads all past and current
-engagements (open and closed, no date limit, templates excluded), with or without
-CSE/market, and compares whole values case-insensitively:
+After the Company and Contact phases, a job phase (`JobText20Service`) runs for:
+Customers selected by the Company flow, parent Companies recovered during the
+run, and the Customers of masters upserted in the run. A job change alone does
+not trigger it. For each Customer it reads all open, non-template engagements
+(no date limit) and maps `text20` and `specification4name` with
+`JobText20Mapper`. The Company receives:
 
-- `client_social_invite`: `Tax Event` when present
-- `invite_to_finrep`: `FINREP Conference` when present
-- `custom_thf_industry` (text): those of `Tax`, `Audit-Insurance`, `Audit-NFP`
-  and `CAS` that are present, joined by commas
+- `client_social_invite`, `invite_to_finrep`
+- `thf_service_education`, `thf_office` and `market` (multi-select checkboxes,
+  sent as semicolon-separated values)
 
-Absent values are sent as empty strings to clear HubSpot. Nothing is sent if the
-job read fails or a record lacks `text20`. This update is separate from
-CSE/market, and Contacts do not receive these properties. All three must exist
-in HubSpot.
+Every HubSpot Contact whose `maconomy_customer_number` is that Customer then
+receives the same `market` as the Company and the Customer card's
+`theaccountmanagername` as `cse`. Absent values are sent as empty strings to
+clear HubSpot. Nothing is sent if the job read fails or a record lacks
+`text20` or `specification4name`. A manual Company retry runs the same phase for
+that Customer. The earlier job-based CSE/market phase has been removed.
 
-The monitoring details show selected job and Customer numbers, the job creation
-date, Company and Contact update counts, safe HubSpot IDs, and coded errors.
-They do not store account manager names, market values, or Contact personal data.
+The monitoring details show Customer, job and Contact counts for this phase and
+coded errors with safe HubSpot IDs. They do not store account manager names,
+market values, or Contact personal data.
