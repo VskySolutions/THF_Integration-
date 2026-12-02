@@ -42,6 +42,9 @@ class SAPConcurInvoiceMappingV2(Base):
     is_approved: Mapped[InvoiceActionStatus] = mapped_column(
         _invoice_action_status, nullable=False, server_default="SKIPPED"
     )
+    is_posted: Mapped[InvoiceActionStatus] = mapped_column(
+        _invoice_action_status, nullable=False, server_default="SKIPPED"
+    )
     created_on_utc: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

@@ -102,6 +102,7 @@ async def _log_invoice(
     failed_lines = [line for line in lines if line["status"] == "FAILED"]
     submission = invoice["submission"]
     approval = invoice["approval"]
+    posting = invoice["posting"]
 
     if invoice["status"] == "FAILED":
         invoice_status = IntegrationStatus.FAILED
@@ -126,6 +127,7 @@ async def _log_invoice(
                 allocation_lines_status=allocation_status,
                 is_submitted=InvoiceActionStatus(submission["status"]),
                 is_approved=InvoiceActionStatus(approval["status"]),
+                is_posted=InvoiceActionStatus(posting["status"]),
             )
         except Exception:
             await session.rollback()
@@ -145,10 +147,17 @@ async def _log_invoice(
             invoice_status = IntegrationStatus.PARTIALLY_SUCCESS
             stage = ProcessingStage.APPROVAL
             message = f"{message}. Invoice submitted. Approval failed: {approval['message']}"
+        elif posting["status"] == InvoiceActionStatus.FAILED:
+            invoice_status = IntegrationStatus.PARTIALLY_SUCCESS
+            stage = ProcessingStage.POSTING
+            message = (
+                f"{message}. Invoice approved. Journal {invoice['journalnumber']} "
+                f"posting failed: {posting['message']}"
+            )
         else:
             invoice_status = IntegrationStatus.SUCCESS
             stage = ProcessingStage.COMPLETED
-            message = f"{message}. Invoice submitted and approved for posting."
+            message = f"{message}. Invoice submitted and approved. {posting['message']}"
 
     await _save_log(
         session,
@@ -162,6 +171,7 @@ async def _log_invoice(
             "lines": lines,
             "submission": submission,
             "approval": approval,
+            "posting": posting,
             "validation_failures": [
                 {
                     "line_index": line["line_index"],

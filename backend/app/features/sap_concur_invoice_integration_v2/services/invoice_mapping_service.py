@@ -18,6 +18,7 @@ async def create_mapping(
     allocation_lines_status: dict[str, Any],
     is_submitted: InvoiceActionStatus,
     is_approved: InvoiceActionStatus,
+    is_posted: InvoiceActionStatus,
 ) -> uuid.UUID:
     mapping = SAPConcurInvoiceMappingV2(
         journalnumber=journalnumber,
@@ -26,6 +27,7 @@ async def create_mapping(
         allocation_lines_status=allocation_lines_status,
         is_submitted=is_submitted,
         is_approved=is_approved,
+        is_posted=is_posted,
     )
     session.add(mapping)
     await session.flush()
