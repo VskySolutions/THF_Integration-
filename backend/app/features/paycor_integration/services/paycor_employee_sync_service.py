@@ -1243,7 +1243,7 @@ class PaycorEmployeeSyncService:
                     )
                 )
 
-            await (
+            mapping = await (
                 employee_mapping_service
                 .complete_mapping(
                     session,
@@ -1253,6 +1253,24 @@ class PaycorEmployeeSyncService:
                     ),
                     maconomy_employee_number=(
                         matched_maconomy_employee_number
+                    ),
+                )
+            )
+
+            await (
+                employee_mapping_service
+                .store_user_creation_source(
+                    session,
+                    mapping,
+                    paycor_user_type=employee.get(
+                        "userType"
+                    ),
+                    paycor_termination_date=(
+                        self._parse_termination_date(
+                            employee.get(
+                                "terminationDate"
+                            )
+                        )
                     ),
                 )
             )
@@ -1548,7 +1566,7 @@ class PaycorEmployeeSyncService:
 
             # Complete or repair the existing mapping only
             # after Maconomy creation succeeds.
-            await (
+            mapping = await (
                 employee_mapping_service
                 .complete_mapping(
                     session,
@@ -1558,6 +1576,24 @@ class PaycorEmployeeSyncService:
                     ),
                     maconomy_employee_number=(
                         maconomy_employee_number
+                    ),
+                )
+            )
+
+            await (
+                employee_mapping_service
+                .store_user_creation_source(
+                    session,
+                    mapping,
+                    paycor_user_type=employee.get(
+                        "userType"
+                    ),
+                    paycor_termination_date=(
+                        self._parse_termination_date(
+                            employee.get(
+                                "terminationDate"
+                            )
+                        )
                     ),
                 )
             )
@@ -2182,6 +2218,19 @@ class PaycorEmployeeSyncService:
                 message,
             )
 
+        mapping = await (
+            employee_mapping_service
+            .update_termination_date(
+                session,
+                mapping,
+                paycor_termination_date=(
+                    self._parse_termination_date(
+                        employee.get("terminationDate")
+                    )
+                ),
+            )
+        )
+
         try:
             (
                 update_result,
@@ -2717,6 +2766,32 @@ class PaycorEmployeeSyncService:
             today,
             today - timedelta(days=1),
         }
+
+    @staticmethod
+    def _parse_termination_date(
+        value: Any,
+    ) -> date | None:
+        if value is None:
+            return None
+
+        if isinstance(value, datetime):
+            return value.date()
+
+        if isinstance(value, date):
+            return value
+
+        if not isinstance(value, str) or not value.strip():
+            return None
+
+        try:
+            return date.fromisoformat(
+                value.strip()[:10]
+            )
+
+        except ValueError as exc:
+            raise PaycorEmployeeSyncServiceError(
+                "Paycor termination date is invalid"
+            ) from exc
 
     @staticmethod
     def _parse_uuid(

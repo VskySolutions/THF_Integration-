@@ -437,6 +437,32 @@ def map_paycor_employee(
             "hire date",
         ).isoformat()
 
+    termination_date_value: str | None = None
+
+    if isinstance(employment_date_data, dict):
+        termination_date_value = (
+            _normalize_optional_string(
+                employment_date_data.get(
+                    "terminationDate"
+                )
+            )
+        )
+
+    if termination_date_value is None:
+        termination_date_value = (
+            _normalize_optional_string(
+                employee_data.get("terminationDate")
+            )
+        )
+
+    termination_date: str | None = None
+
+    if termination_date_value is not None:
+        termination_date = _parse_paycor_date(
+            termination_date_value,
+            "termination date",
+        ).isoformat()
+
     # FLSA is optional and comes from Paycor status data.
     status_data = employee_data.get("statusData")
 
@@ -627,6 +653,10 @@ def map_paycor_employee(
         "suffix": suffix,
         "emailAddress": email_address,
         "hireDate": hire_date,
+        "terminationDate": termination_date,
+        "userType": _normalize_optional_string(
+            employee_data.get("userType")
+        ),
         "flsa": flsa,
         "annualHours": employee_data.get("annualHours"),
         "billRateDescription": _normalize_optional_string(

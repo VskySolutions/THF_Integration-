@@ -70,6 +70,12 @@ EMPLOYEE_LOOKUP_FIELDS = (
     "employeenumber",
 )
 
+USER_SOURCE_EMPLOYEE_FIELDS = (
+    "employeenumber",
+    "electronicmailaddress",
+    "dateemployed",
+)
+
 
 EMPLOYEE_REVISION_CARD_FIELDS = (
     "selectioncriteriavar",
@@ -158,6 +164,45 @@ class MaconomyEmployeeService:
         except httpx.HTTPError as exc:
             raise MaconomyEmployeeServiceError(
                 "Unable to retrieve Maconomy employees"
+            ) from exc
+
+    async def get_employee_by_number(
+        self,
+        employee_number: str,
+    ) -> dict[str, Any] | None:
+        """Return one Maconomy employee by employee number."""
+
+        normalized_employee_number = str(
+            employee_number
+        ).strip()
+
+        if not normalized_employee_number:
+            raise MaconomyEmployeeServiceError(
+                "Maconomy employee number is required"
+            )
+
+        try:
+            async with httpx.AsyncClient(
+                timeout=self.timeout
+            ) as client:
+                reconnect_token = (
+                    await self._get_reconnect_token(
+                        client
+                    )
+                )
+
+                return await self._get_employee_by_number(
+                    client,
+                    reconnect_token,
+                    normalized_employee_number,
+                )
+
+        except MaconomyEmployeeServiceError:
+            raise
+
+        except httpx.HTTPError as exc:
+            raise MaconomyEmployeeServiceError(
+                "Unable to retrieve Maconomy employee"
             ) from exc
 
     async def get_employee_reference_lookups(
@@ -707,6 +752,86 @@ class MaconomyEmployeeService:
             "Maconomy employee filter exceeded "
             "the maximum page limit"
         )
+
+    async def _get_employee_by_number(
+        self,
+        client: httpx.AsyncClient,
+        reconnect_token: str,
+        employee_number: str,
+    ) -> dict[str, Any] | None:
+        escaped_employee_number = (
+            employee_number.replace("'", "''")
+        )
+        response = await client.post(
+            f"{self._employees_read_url()}/filter",
+            headers=self._container_headers(
+                reconnect_token
+            ),
+            json={
+                "restriction": (
+                    "employeenumber="
+                    f"'{escaped_employee_number}'"
+                ),
+                "fields": list(
+                    USER_SOURCE_EMPLOYEE_FIELDS
+                ),
+                "offset": 0,
+                "limit": 2,
+            },
+        )
+        response.raise_for_status()
+
+        try:
+            records = response.json()["panes"]["filter"][
+                "records"
+            ]
+
+        except (KeyError, TypeError, ValueError) as exc:
+            raise MaconomyEmployeeServiceError(
+                "Invalid Maconomy employee filter response"
+            ) from exc
+
+        if not isinstance(records, list):
+            raise MaconomyEmployeeServiceError(
+                "Invalid Maconomy employee filter response"
+            )
+
+        employees: list[dict[str, Any]] = []
+
+        for record in records:
+            if not isinstance(record, dict):
+                raise MaconomyEmployeeServiceError(
+                    "Invalid Maconomy employee record"
+                )
+
+            employee = record.get("data")
+
+            if not isinstance(employee, dict):
+                raise MaconomyEmployeeServiceError(
+                    "Invalid Maconomy employee record"
+                )
+
+            employees.append(employee)
+
+        if not employees:
+            return None
+
+        if len(employees) > 1:
+            raise MaconomyEmployeeServiceError(
+                "Maconomy returned multiple employees for "
+                f"employee number {employee_number}"
+            )
+
+        loaded_employee_number = str(
+            employees[0].get("employeenumber", "")
+        ).strip()
+
+        if loaded_employee_number != employee_number:
+            raise MaconomyEmployeeServiceError(
+                "Maconomy returned a different employee number"
+            )
+
+        return employees[0]
 
     async def _get_reference_lookup(
         self,

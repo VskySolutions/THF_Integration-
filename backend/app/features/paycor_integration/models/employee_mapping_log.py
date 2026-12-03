@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (
+    Date,
     DateTime,
     Enum,
     Integer,
@@ -64,6 +65,16 @@ class PaycorEmployeeMappingLog(Base):
 
     maconomy_employee_number: Mapped[str | None] = mapped_column(
         Text,
+        nullable=True,
+    )
+
+    paycor_user_type: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+
+    paycor_termination_date: Mapped[date | None] = mapped_column(
+        Date,
         nullable=True,
     )
 

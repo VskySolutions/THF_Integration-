@@ -1,11 +1,11 @@
 """Database operations for Paycor employee mappings."""
 
 import uuid
+from datetime import date, datetime, timezone
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from datetime import datetime, timezone
 
 from app.features.paycor_integration.models.employee_mapping_log import (
     PaycorEmployeeMappingLog,
@@ -114,6 +114,56 @@ async def complete_mapping(
         paycor_employee_number=paycor_employee_number,
         maconomy_employee_number=maconomy_employee_number,
     )
+
+
+async def store_user_creation_source(
+    session: AsyncSession,
+    mapping: PaycorEmployeeMappingLog,
+    *,
+    paycor_user_type: str | None,
+    paycor_termination_date: date | None,
+) -> PaycorEmployeeMappingLog:
+    """Store User source values captured during Employee creation."""
+
+    normalized_user_type = (
+        paycor_user_type.strip()
+        if isinstance(paycor_user_type, str)
+        and paycor_user_type.strip()
+        else None
+    )
+
+    if (
+        mapping.paycor_user_type is None
+        and normalized_user_type is not None
+    ):
+        mapping.paycor_user_type = normalized_user_type
+
+    mapping.paycor_termination_date = (
+        paycor_termination_date
+    )
+
+    await session.commit()
+    await session.refresh(mapping)
+
+    return mapping
+
+
+async def update_termination_date(
+    session: AsyncSession,
+    mapping: PaycorEmployeeMappingLog,
+    *,
+    paycor_termination_date: date | None,
+) -> PaycorEmployeeMappingLog:
+    """Refresh the termination date from a Paycor Employee update."""
+
+    mapping.paycor_termination_date = (
+        paycor_termination_date
+    )
+
+    await session.commit()
+    await session.refresh(mapping)
+
+    return mapping
     
 
 async def list_complete_mappings(
