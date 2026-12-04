@@ -28,6 +28,9 @@ from app.features.paycor_integration.mappers import (
     map_paycor_employee,
     map_paycor_primary_address,
 )
+from app.features.paycor_integration.mappers.employee_mapper import (
+    resolve_department_entity,
+)
 from app.features.paycor_integration.services import (
     employee_mapping_service,
     integration_log_service,
@@ -113,6 +116,7 @@ SKIPPABLE_MACONOMY_UPDATE_FIELDS = frozenset(
         "remark5",
         "specification4name",
         "superioremployee",
+        "absenceapprover",
         "text10",
     }
 ) | ADDRESS_UPDATE_FIELDS | FIXED_WORKING_TIME_UPDATE_FIELDS
@@ -177,6 +181,7 @@ class PaycorEmployeeSyncService:
 
         (
             entities_by_description,
+            active_entities_by_code,
             specification4_by_description,
             country_lookups,
             employee_types_by_description,
@@ -259,6 +264,9 @@ class PaycorEmployeeSyncService:
                         entities_by_description=(
                             entities_by_description
                         ),
+                        active_entities_by_code=(
+                            active_entities_by_code
+                        ),
                         specification4_by_description=(
                             specification4_by_description
                         ),
@@ -333,6 +341,7 @@ class PaycorEmployeeSyncService:
 
         (
             entities_by_description,
+            active_entities_by_code,
             specification4_by_description,
             country_lookups,
             employee_types_by_description,
@@ -344,6 +353,9 @@ class PaycorEmployeeSyncService:
                 employee,
                 entities_by_description=(
                     entities_by_description
+                ),
+                active_entities_by_code=(
+                    active_entities_by_code
                 ),
                 specification4_by_description=(
                     specification4_by_description
@@ -438,6 +450,7 @@ class PaycorEmployeeSyncService:
 
         (
             entities_by_description,
+            active_entities_by_code,
             specification4_by_description,
             country_lookups,
             employee_types_by_description,
@@ -449,6 +462,9 @@ class PaycorEmployeeSyncService:
                 employee,
                 entities_by_description=(
                     entities_by_description
+                ),
+                active_entities_by_code=(
+                    active_entities_by_code
                 ),
                 specification4_by_description=(
                     specification4_by_description
@@ -598,6 +614,7 @@ class PaycorEmployeeSyncService:
 
         (
             entities_by_description,
+            active_entities_by_code,
             specification4_by_description,
             country_lookups,
             employee_types_by_description,
@@ -729,6 +746,9 @@ class PaycorEmployeeSyncService:
                         employee,
                         entities_by_description=(
                             entities_by_description
+                        ),
+                        active_entities_by_code=(
+                            active_entities_by_code
                         ),
                         specification4_by_description=(
                             specification4_by_description
@@ -882,6 +902,7 @@ class PaycorEmployeeSyncService:
         dict[str, str],
         dict[str, str],
         dict[str, str],
+        MaconomyCountryLookups,
         dict[str, str],
     ]:
         """Load Maconomy employee reference values once."""
@@ -968,35 +989,26 @@ class PaycorEmployeeSyncService:
         employee: dict[str, Any],
         *,
         entities_by_description: dict[str, str],
+        active_entities_by_code: dict[str, str],
         specification4_by_description: dict[str, str],
         employee_types_by_description: dict[str, str],
     ) -> dict[str, Any]:
         resolved_employee = dict(employee)
 
-        department_description = (
-            cls._normalize_reference_description(
-                employee.get("department")
+        try:
+            entity_code = resolve_department_entity(
+                employee.get("departmentNumber"),
+                active_entities_by_code=(
+                    active_entities_by_code
+                ),
+                entities_by_description=(
+                    entities_by_description
+                ),
             )
-        )
-
-        if department_description is None:
+        except ValueError as exc:
             raise PaycorEmployeeSyncServiceError(
-                "Paycor department is required for "
-                "Maconomy Entity mapping"
-            )
-
-        entity_code = entities_by_description.get(
-            cls._reference_lookup_key(
-                department_description
-            )
-        )
-
-        if entity_code is None:
-            raise PaycorEmployeeSyncServiceError(
-                "No active Maconomy Entity matches "
-                "Paycor department description "
-                f"{department_description!r}"
-            )
+                str(exc)
+            ) from exc
 
         resolved_employee[
             "maconomyEntityName"
@@ -1923,9 +1935,9 @@ class PaycorEmployeeSyncService:
             is not None
         ):
             message_notes.append(
-                "superior employee "
+                "superior employee and absence approver "
                 f"{skipped_manager_employee_number} "
-                "was not assigned because it does "
+                "were not assigned because the manager does "
                 "not exist in Maconomy"
             )
 

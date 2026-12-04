@@ -37,6 +37,14 @@ FIXED_WORKING_TIME_FIELDS = (
     *WEEKEND_FIXED_WORKING_TIME_FIELDS,
 )
 
+DEPARTMENT_ENTITY_BY_LAST_DIGIT = {
+    "1": "Assurance",
+    "2": "Tax",
+    "3": "Admin",
+    "4": "GCS",
+    "5": "CAS",
+}
+
 
 class EmployeeAddressMappingError(ValueError):
     """Raised when an employee address cannot resolve a country."""
@@ -44,6 +52,61 @@ class EmployeeAddressMappingError(ValueError):
 
 class EmployeeAnnualHoursMappingError(ValueError):
     """Raised when annual hours cannot produce a weekly schedule."""
+
+
+def resolve_department_entity(
+    department_number: Any,
+    *,
+    active_entities_by_code: dict[str, str],
+    entities_by_description: dict[str, str],
+) -> str:
+    """Resolve a Paycor department code to an active Maconomy Entity."""
+
+    code = (
+        str(department_number).strip()
+        if department_number is not None
+        else ""
+    )
+
+    if not code:
+        raise ValueError(
+            "Paycor department code is required for "
+            "Maconomy Entity mapping"
+        )
+
+    if code != "999999":
+        exact_entity = active_entities_by_code.get(
+            code.casefold()
+        )
+
+        if exact_entity is not None:
+            return exact_entity
+
+    if code == "999999" or (
+        len(code) == 2 and code.isdecimal()
+    ):
+        entity_description = "Default"
+    elif len(code) == 6 and code.isdecimal():
+        entity_description = DEPARTMENT_ENTITY_BY_LAST_DIGIT.get(
+            code[-1], "Default"
+        )
+    else:
+        raise ValueError(
+            "Unsupported Paycor department code "
+            f"{code!r} for Maconomy Entity mapping"
+        )
+
+    entity_code = entities_by_description.get(
+        entity_description.casefold()
+    )
+
+    if entity_code is None:
+        raise ValueError(
+            f"No active Maconomy Entity matches {entity_description!r} "
+            f"for Paycor department code {code!r}"
+        )
+
+    return entity_code
 
 
 def _normalize_optional_string(
@@ -850,6 +913,9 @@ def map_paycor_employee_to_maconomy(
         maconomy_data[
             "superioremployee"
         ] = manager_employee_number
+        maconomy_data[
+            "absenceapprover"
+        ] = manager_employee_number
 
     return {
     "data": maconomy_data,
@@ -875,6 +941,7 @@ MACONOMY_EMPLOYEE_UPDATE_FIELDS = (
     "employeetype",
     "remark5",
     "superioremployee",
+    "absenceapprover",
     "name2",
     "name3",
     "name5",

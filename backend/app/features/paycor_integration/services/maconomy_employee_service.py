@@ -45,6 +45,7 @@ EMPLOYEE_FIELDS = (
     "electronicmailaddress",
     "position",
     "superioremployee",
+    "absenceapprover",
     "instancekey",
     "text10",
     "personaltitle",
@@ -103,6 +104,7 @@ EMPLOYEE_REVISION_TABLE_FIELDS = (
     "personaltitle",
     "entityname",
     "superioremployee",
+    "absenceapprover",
     "name2",
     "name3",
     "name5",
@@ -210,6 +212,7 @@ class MaconomyEmployeeService:
     ) -> tuple[
         dict[str, str],
         dict[str, str],
+        dict[str, str],
         MaconomyCountryLookups,
         dict[str, str],
     ]:
@@ -226,8 +229,8 @@ class MaconomyEmployeeService:
                 )
 
                 (
-                    entities_by_description,
-                    specification4_by_description,
+                    entity_lookups,
+                    specification4_lookups,
                     country_lookups,
                     employee_types_by_description,
                 ) = await asyncio.gather(
@@ -253,8 +256,16 @@ class MaconomyEmployeeService:
                     ),
                 )
 
+                entities_by_description, active_entities_by_code = (
+                    entity_lookups
+                )
+                specification4_by_description, _ = (
+                    specification4_lookups
+                )
+
                 return (
                     entities_by_description,
+                    active_entities_by_code,
                     specification4_by_description,
                     country_lookups,
                     employee_types_by_description,
@@ -840,7 +851,7 @@ class MaconomyEmployeeService:
         *,
         container_name: str,
         code_field: str,
-    ) -> dict[str, str]:
+    ) -> tuple[dict[str, str], dict[str, str]]:
         shortname = quote(
             self.settings.maconomy_shortname,
             safe="",
@@ -885,6 +896,7 @@ class MaconomyEmployeeService:
             )
 
         lookup: dict[str, str] = {}
+        active_codes: dict[str, str] = {}
 
         for record in records:
             if not isinstance(record, dict):
@@ -920,6 +932,9 @@ class MaconomyEmployeeService:
                 else ""
             )
 
+            if code:
+                active_codes[code.casefold()] = code
+
             if not description or not code:
                 continue
 
@@ -942,7 +957,7 @@ class MaconomyEmployeeService:
 
             lookup[normalized_description] = code
 
-        return lookup
+        return lookup, active_codes
 
     async def _get_employee_type_lookup(
         self,
