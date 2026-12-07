@@ -28,6 +28,12 @@ class PurposeCreationStatus(str, Enum):
     SKIPPED = "SKIPPED"
 
 
+class EmployeeDimensionsAssignmentStatus(str, Enum):
+    PENDING = "PENDING"
+    SUCCESS = "SUCCESS"
+    FAILED = "FAILED"
+
+
 class SAPConcurUserCreationStatus(str, Enum):
     SUCCESS = "SUCCESS"
     FAILURE = "FAILURE"

@@ -105,6 +105,8 @@ EMPLOYEE_REVISION_TABLE_FIELDS = (
     "entityname",
     "superioremployee",
     "absenceapprover",
+    "specification5name",
+    "purposename",
     "name2",
     "name3",
     "name5",
@@ -578,6 +580,92 @@ class MaconomyEmployeeService:
             ) from exc
             
     
+
+    async def assign_employee_dimensions(
+        self,
+        *,
+        employee_number: str,
+        specification5_name: str,
+        purpose_name: str,
+    ) -> dict[str, Any]:
+        """Assign existing Specification 5 and Purpose to one Employee."""
+
+        employee_number = str(employee_number).strip()
+        specification5_name = str(specification5_name).strip()
+        purpose_name = str(purpose_name).strip()
+
+        if not all((employee_number, specification5_name, purpose_name)):
+            raise MaconomyEmployeeServiceError(
+                "Employee number, Specification 5, and Purpose "
+                "are required for dimension assignment"
+            )
+
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                reconnect_token = await self._get_reconnect_token(client)
+                instance_id, concurrency_token = (
+                    await self._start_employee_revision_instance(
+                        client,
+                        reconnect_token,
+                    )
+                )
+                current_employee, update_url, concurrency_token = (
+                    await self._load_employee_revision(
+                        client,
+                        reconnect_token,
+                        instance_id,
+                        concurrency_token,
+                        employee_number,
+                    )
+                )
+
+                loaded_employee_number = str(
+                    current_employee.get("employeenumber") or ""
+                ).strip()
+                if loaded_employee_number != employee_number:
+                    raise MaconomyEmployeeServiceError(
+                        "Maconomy returned a different employee number"
+                    )
+
+                desired_data = {
+                    "specification5name": specification5_name,
+                    "purposename": purpose_name,
+                }
+                changed_data = {
+                    field_name: value
+                    for field_name, value in desired_data.items()
+                    if str(current_employee.get(field_name) or "").strip()
+                    != value
+                }
+
+                if not changed_data:
+                    return {"updated": False, "changedFields": []}
+
+                await self._submit_employee_revision_update(
+                    client,
+                    reconnect_token,
+                    update_url,
+                    concurrency_token,
+                    current_employee,
+                    changed_data,
+                )
+
+                return {
+                    "updated": True,
+                    "changedFields": sorted(changed_data),
+                }
+
+        except httpx.HTTPStatusError as exc:
+            raise MaconomyEmployeeServiceError(
+                "Maconomy Employee dimension assignment failed "
+                f"with HTTP {exc.response.status_code}: "
+                f"{exc.response.text.strip()[:2000]}"
+            ) from exc
+
+        except httpx.HTTPError as exc:
+            raise MaconomyEmployeeServiceError(
+                "Maconomy Employee dimension assignment request failed"
+            ) from exc
 
     async def _get_reconnect_token(
         self,

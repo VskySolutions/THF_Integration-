@@ -22,6 +22,7 @@ from sqlalchemy.orm import (
 from app.db.base import Base
 from app.features.paycor_integration.constants import (
     EmpVendorCreationStatus,
+    EmployeeDimensionsAssignmentStatus,
     PurposeCreationStatus,
     SAPConcurUserCreationStatus,
     Spec5CreationStatus,
@@ -123,6 +124,23 @@ class PaycorEmployeeMappingLog(Base):
     )
 
     maconomy_purpose_name: Mapped[
+        str | None
+    ] = mapped_column(
+        Text,
+        nullable=True,
+    )
+
+    employee_dimensions_assignment_status: Mapped[
+        EmployeeDimensionsAssignmentStatus | None
+    ] = mapped_column(
+        Enum(
+            EmployeeDimensionsAssignmentStatus,
+            name="paycor_employee_dimensions_assignment_status",
+        ),
+        nullable=True,
+    )
+
+    employee_dimensions_assignment_error: Mapped[
         str | None
     ] = mapped_column(
         Text,

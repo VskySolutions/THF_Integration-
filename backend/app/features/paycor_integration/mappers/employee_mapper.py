@@ -91,10 +91,7 @@ def resolve_department_entity(
             code[-1], "Default"
         )
     else:
-        raise ValueError(
-            "Unsupported Paycor department code "
-            f"{code!r} for Maconomy Entity mapping"
-        )
+        entity_description = "Default"
 
     entity_code = entities_by_description.get(
         entity_description.casefold()

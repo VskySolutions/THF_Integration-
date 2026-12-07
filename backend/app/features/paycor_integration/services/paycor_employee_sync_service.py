@@ -15,6 +15,7 @@ from app.features.integration_services.services.integration_service import (
 )
 from app.features.paycor_integration.constants import (
     EmpVendorCreationStatus,
+    EmployeeDimensionsAssignmentStatus,
     IntegrationAction,
     IntegrationStatus,
     PurposeCreationStatus,
@@ -30,6 +31,9 @@ from app.features.paycor_integration.mappers import (
 )
 from app.features.paycor_integration.mappers.employee_mapper import (
     resolve_department_entity,
+)
+from app.features.paycor_integration.models.employee_mapping_log import (
+    PaycorEmployeeMappingLog,
 )
 from app.features.paycor_integration.services import (
     employee_mapping_service,
@@ -1295,15 +1299,30 @@ class PaycorEmployeeSyncService:
             mapping.is_emp_vendor_created = (
                 EmpVendorCreationStatus.SKIPPED
             )
-            mapping.is_spec5_created = (
-                Spec5CreationStatus.SKIPPED
-            )
-            mapping.is_purpose_created = (
-                PurposeCreationStatus.SKIPPED
-            )
+            if mapping.is_spec5_created != Spec5CreationStatus.SUCCESS:
+                mapping.is_spec5_created = Spec5CreationStatus.SKIPPED
+            if mapping.is_purpose_created != PurposeCreationStatus.SUCCESS:
+                mapping.is_purpose_created = PurposeCreationStatus.SKIPPED
             mapping.is_sap_concur_created = (
                 SAPConcurUserCreationStatus.SKIPPED
             )
+
+            if (
+                mapping.employee_dimensions_assignment_status
+                != EmployeeDimensionsAssignmentStatus.SUCCESS
+                and mapping.is_spec5_created == Spec5CreationStatus.SUCCESS
+                and mapping.is_purpose_created == PurposeCreationStatus.SUCCESS
+            ):
+                assignment_message = await self._assign_employee_dimensions(
+                    session,
+                    mapping=mapping,
+                    employee_number=matched_maconomy_employee_number,
+                    paycor_employee_id=paycor_employee_id,
+                    paycor_employee_number=paycor_employee_number,
+                    legal_entity_id=legal_entity_id,
+                )
+                if assignment_message:
+                    message = f"{message}; {assignment_message}"
 
             await self._write_log(
                 session,
@@ -1779,6 +1798,15 @@ class PaycorEmployeeSyncService:
                 )
             )
 
+            if (
+                str(created_spec5.get("specification5name") or "").strip()
+                != maconomy_employee_number
+            ):
+                raise ValueError(
+                    "Specification 5 creation returned a different name "
+                    f"for Employee {maconomy_employee_number}"
+                )
+
             await Specification5LogService.record_specification5_result(
                 session,
                 mapping=mapping,
@@ -1822,6 +1850,15 @@ class PaycorEmployeeSyncService:
                 )
             )
 
+            if (
+                str(created_purpose.get("purposename") or "").strip()
+                != maconomy_employee_number
+            ):
+                raise ValueError(
+                    "Purpose creation returned a different name "
+                    f"for Employee {maconomy_employee_number}"
+                )
+
             await PurposeLogService.record_purpose_result(
                 session,
                 mapping=mapping,
@@ -1851,6 +1888,21 @@ class PaycorEmployeeSyncService:
                 status=PurposeCreationStatus.FAILURE,
                 error_message=purpose_failure_message,
             )
+
+        if (
+            mapping.is_spec5_created == Spec5CreationStatus.SUCCESS
+            and mapping.is_purpose_created == PurposeCreationStatus.SUCCESS
+        ):
+            assignment_message = await self._assign_employee_dimensions(
+                session,
+                mapping=mapping,
+                employee_number=maconomy_employee_number,
+                paycor_employee_id=paycor_employee_id,
+                paycor_employee_number=paycor_employee_number,
+                legal_entity_id=legal_entity_id,
+            )
+            if assignment_message:
+                message_notes.append(assignment_message)
 
         # SAP Concur user creation. Runs only for freshly created
         # employees; a failure must never fail the already-created employee record.
@@ -1981,6 +2033,93 @@ class PaycorEmployeeSyncService:
             maconomy_employee_number,
             message,
         )
+
+    async def _assign_employee_dimensions(
+        self,
+        session: AsyncSession,
+        *,
+        mapping: PaycorEmployeeMappingLog,
+        employee_number: str,
+        paycor_employee_id: uuid.UUID,
+        paycor_employee_number: str,
+        legal_entity_id: int,
+    ) -> str | None:
+        """Assign existing dimensions; retry without creating any records."""
+
+        if (
+            mapping.is_spec5_created != Spec5CreationStatus.SUCCESS
+            or mapping.is_purpose_created != PurposeCreationStatus.SUCCESS
+        ):
+            return None
+
+        spec5_name = str(mapping.maconomy_spec5_name or "").strip()
+        purpose_name = str(mapping.maconomy_purpose_name or "").strip()
+        employee_number = str(employee_number).strip()
+
+        mapping.employee_dimensions_assignment_status = (
+            EmployeeDimensionsAssignmentStatus.PENDING
+        )
+        mapping.employee_dimensions_assignment_error = None
+        await session.commit()
+
+        try:
+            if (
+                not employee_number
+                or str(mapping.maconomy_employee_number or "").strip()
+                != employee_number
+                or spec5_name != employee_number
+                or purpose_name != employee_number
+            ):
+                raise ValueError(
+                    "Specification 5 and Purpose names must match "
+                    "the mapped Maconomy Employee number"
+                )
+
+            await self.maconomy_service.assign_employee_dimensions(
+                employee_number=employee_number,
+                specification5_name=spec5_name,
+                purpose_name=purpose_name,
+            )
+        except Exception as exc:  # Do not fail the already-created Employee.
+            message = (
+                f"Dimensions created; failed to update Employee "
+                f"{employee_number}: {exc}"
+            )
+            mapping.employee_dimensions_assignment_status = (
+                EmployeeDimensionsAssignmentStatus.FAILED
+            )
+            mapping.employee_dimensions_assignment_error = str(exc)
+            await self._write_log(
+                session,
+                mapping_id=mapping.id,
+                paycor_employee_id=paycor_employee_id,
+                paycor_employee_number=paycor_employee_number,
+                legal_entity_id=legal_entity_id,
+                status=IntegrationStatus.FAILED,
+                action=IntegrationAction.UPDATE,
+                message=message,
+            )
+            return message
+
+        mapping.employee_dimensions_assignment_status = (
+            EmployeeDimensionsAssignmentStatus.SUCCESS
+        )
+        mapping.employee_dimensions_assignment_error = None
+        message = (
+            f"Dimensions created and updated on Employee "
+            f"{employee_number} successfully"
+        )
+        await self._write_log(
+            session,
+            mapping_id=mapping.id,
+            paycor_employee_id=paycor_employee_id,
+            paycor_employee_number=paycor_employee_number,
+            legal_entity_id=legal_entity_id,
+            status=IntegrationStatus.SUCCESS,
+            action=IntegrationAction.UPDATE,
+            message=message,
+        )
+        return message
 
     async def _reconcile_existing_employee_mapping(
         self,
