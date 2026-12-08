@@ -17,6 +17,7 @@ class SAPConcurVendorService:
 
     _TOKEN_EXPIRY_MARGIN_SECONDS: ClassVar[float] = 60.0
     _DEFAULT_TOKEN_TTL_SECONDS: ClassVar[float] = 3600.0
+    _MAX_VENDOR_PAGES: ClassVar[int] = 500
     _VENDOR_FIELDS: ClassVar[tuple[str, ...]] = (
         "VendorCode",
         "VendorName",
@@ -143,57 +144,99 @@ class SAPConcurVendorService:
         return response
 
     async def get_approved_vendors(self) -> dict[str, Any]:
-        url = (
-            f"{self.settings.sap_concur_api_base_url}"
-            "/api/v3.1/invoice/vendors"
+        """Fetch approved vendors from every page before returning the batch."""
+        url = httpx.URL(
+            f"{str(self.settings.sap_concur_api_base_url).rstrip('/')}"
+            "/api/v3.1/invoice/vendors",
+            params={"approved": "true", "limit": 999},
         )
+        origin = (url.scheme, url.host, url.port)
         headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
         }
-        params = {
-            # "vendorCode": "4029-0",
-            "approved": "true", 
-            "limit": 999
-        }
+        all_vendors: list[dict[str, Any]] = []
+        visited_urls: set[httpx.URL] = set()
 
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await self._request_with_auth(
-                    client,
-                    "GET",
-                    url,
-                    headers=headers,
-                    params=params,
-                )
-                response.raise_for_status()
+                for _ in range(self._MAX_VENDOR_PAGES):
+                    if url in visited_urls:
+                        raise SAPConcurVendorServiceError(
+                            "SAP Concur vendor pagination repeated a page URL"
+                        )
+                    visited_urls.add(url)
+
+                    response = await self._request_with_auth(
+                        client, "GET", str(url), headers=headers
+                    )
+                    response.raise_for_status()
+                    try:
+                        payload = response.json()
+                    except (TypeError, ValueError) as exc:
+                        raise SAPConcurVendorServiceError(
+                            "Invalid SAP Concur vendors response"
+                        ) from exc
+                    if not isinstance(payload, dict):
+                        raise SAPConcurVendorServiceError(
+                            "Invalid SAP Concur vendors response"
+                        )
+
+                    vendors = payload.get("Vendor")
+                    if vendors is not None and not isinstance(vendors, list):
+                        raise SAPConcurVendorServiceError(
+                            "Invalid SAP Concur vendors response"
+                        )
+                    all_vendors.extend(
+                        {field: vendor.get(field) for field in self._VENDOR_FIELDS}
+                        for vendor in (vendors or [])
+                        if isinstance(vendor, dict)
+                    )
+
+                    next_url = self._resolve_vendor_next_page(
+                        url, payload.get("NextPage")
+                    )
+                    if next_url is None:
+                        return {"vendors": all_vendors}
+                    if (next_url.scheme, next_url.host, next_url.port) != origin:
+                        raise SAPConcurVendorServiceError(
+                            "SAP Concur vendor NextPage URL points outside the configured origin"
+                        )
+                    url = next_url
         except httpx.HTTPError as exc:
             raise SAPConcurVendorServiceError(
                 "SAP Concur vendors request failed"
             ) from exc
 
-        try:
-            payload = response.json()
-        except (TypeError, ValueError) as exc:
-            raise SAPConcurVendorServiceError(
-                "Invalid SAP Concur vendors response"
-            ) from exc
-        if not isinstance(payload, dict):
-            raise SAPConcurVendorServiceError(
-                "Invalid SAP Concur vendors response"
-            )
+        raise SAPConcurVendorServiceError(
+            f"SAP Concur vendor pagination exceeded {self._MAX_VENDOR_PAGES} pages"
+        )
 
-        vendors = payload.get("Vendor")
-        if vendors is not None and not isinstance(vendors, list):
+    @staticmethod
+    def _resolve_vendor_next_page(
+        current_url: httpx.URL, next_page: object
+    ) -> httpx.URL | None:
+        if next_page is None:
+            return None
+        if not isinstance(next_page, str):
+            raise SAPConcurVendorServiceError("Invalid SAP Concur vendor NextPage URL")
+
+        next_page = next_page.strip()
+        if not next_page:
+            return None
+
+        try:
+            if "\\" in next_page or any(char.isspace() for char in next_page):
+                raise httpx.InvalidURL("Invalid NextPage URL")
+            reference = httpx.URL(next_page)
+            requires_host = bool(reference.scheme) or next_page.startswith("//")
+            if (requires_host and not reference.host) or reference.userinfo:
+                raise httpx.InvalidURL("Invalid NextPage URL")
+            return current_url.join(reference).copy_with(fragment=None)
+        except (httpx.InvalidURL, ValueError) as exc:
             raise SAPConcurVendorServiceError(
-                "Invalid SAP Concur vendors response"
-            )
-        all_vendors = [
-            {field: vendor.get(field) for field in self._VENDOR_FIELDS}
-            for vendor in (vendors or [])
-            if isinstance(vendor, dict)
-        ]
-        return {"vendors": all_vendors}
+                "Invalid SAP Concur vendor NextPage URL"
+            ) from exc
 
     async def get_vendor_by_code(
         self, vendor_code: str

@@ -30,7 +30,8 @@ Order: all skipped first, then all attempted (each group in Concur order).
 ## Flow
 
 1. **Retrieve SAP Concur vendors** — `SAPConcurVendorService().get_approved_vendors()`:
-   - Bearer auth via shared token cache; `GET {base}/api/v3.1/invoice/vendors` with `params={"approved": "true", "limit": 999}` (single call, no pagination).
+   - The initial authenticated `GET {base}/api/v3.1/invoice/vendors` requests approved vendors with `approved=true` and `limit=999`. The fetch follows Concur's `NextPage` links on the configured origin until there is no next link.
+   - Maconomy processing starts after all pages are fetched. A failed page, invalid link, repeated page URL, or more than 500 pages fails the fetch.
    - Reads the `Vendor` array and projects each record to: `VendorCode`, `VendorName`, `AddressCode`, `Address1`, `Address2`, `City`, `State`, `PostalCode`, `CountryCode`, `Country`, `CurrencyCode`, `TaxID`, `ContactFirstName`, `ContactLastName`, `ContactEmail`, `ContactPhoneNumber`, `PaymentMethodType`.
 2. **Retrieve Maconomy vendors** — `MaconomyService.get_all_vendors()`:
    - `POST {maconomy_url}/maconomy-api/containers/{shortname}/vendorcard/filter`
