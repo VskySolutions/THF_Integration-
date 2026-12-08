@@ -4,7 +4,7 @@ import uuid
 from typing import Annotated, Any
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
@@ -49,6 +49,15 @@ require_active_invoice_sync = Depends(
 )
 
 
+def _new_execution_id(request: Request) -> uuid.UUID:
+    request_id = uuid.uuid4()
+    request.state.request_id = request_id
+    return request_id
+
+
+InvoiceExecutionId = Annotated[uuid.UUID | None, Depends(_new_execution_id)]
+
+
 def _invoice_id(entry: dict[str, Any]) -> str:
     invoice = entry["invoice"]
     return str(invoice.get("PaymentRequestId") or invoice.get("ID") or "").strip()
@@ -66,6 +75,7 @@ def _sap_line_id(line: Any, index: int) -> str:
 async def _save_log(
     session: AsyncSession,
     *,
+    request_id: uuid.UUID,
     invoice_id: str = "N/A",
     mapping_id: uuid.UUID | None = None,
     status: IntegrationStatus,
@@ -77,6 +87,7 @@ async def _save_log(
     try:
         await integration_log_service.create_log(
             session,
+            request_id=request_id,
             mapping_id=mapping_id,
             invoice_id=invoice_id,
             status=status,
@@ -95,6 +106,7 @@ async def _log_invoice(
     invoice: dict[str, Any],
     lines: list[dict[str, Any]],
     *,
+    request_id: uuid.UUID,
     action: IntegrationAction = IntegrationAction.CREATE,
 ) -> tuple[IntegrationStatus, ProcessingStage, str]:
     invoice_id = invoice["invoice_id"]
@@ -161,6 +173,7 @@ async def _log_invoice(
 
     await _save_log(
         session,
+        request_id=request_id,
         mapping_id=mapping_id,
         invoice_id=invoice_id or "N/A",
         status=invoice_status,
@@ -209,6 +222,8 @@ async def _filter_synced(
     session: AsyncSession,
     maconomy_service: MaconomyInvoiceService,
     entries: list[dict[str, Any]],
+    *,
+    request_id: uuid.UUID,
 ) -> list[dict[str, Any]]:
     invoice_ids = [_invoice_id(entry) for entry in entries]
     lookup_ids = [invoice_id for invoice_id in invoice_ids if invoice_id]
@@ -226,6 +241,7 @@ async def _filter_synced(
             continue
         await _save_log(
             session,
+            request_id=request_id,
             invoice_id=invoice_id,
             status=IntegrationStatus.SKIPPED,
             stage=ProcessingStage.INVOICE_CREATION,
@@ -240,20 +256,25 @@ async def _filter_synced(
     response_model=dict[str, Any],
     dependencies=[require_active_invoice_sync],
 )
-async def sync_sap_concur_invoices(session: DatabaseSession) -> dict[str, Any]:
+async def sync_sap_concur_invoices(
+    session: DatabaseSession,
+    request_id: InvoiceExecutionId = None,
+) -> dict[str, Any]:
+    request_id = request_id or uuid.uuid4()
     maconomy_service = MaconomyInvoiceService()
     stage = ProcessingStage.INVOICE_FETCH
     operation = "fetch SAP Concur invoices"
     try:
         entries = await _fetch_entries()
         operation = "pre-check existing Maconomy invoices"
-        pending = await _filter_synced(session, maconomy_service, entries)
+        pending = await _filter_synced(session, maconomy_service, entries, request_id=request_id)
         stage = ProcessingStage.INVOICE_CREATION
         operation = "prepare Maconomy invoice creation"
         results = await maconomy_service.create_invoices(pending) if pending else []
     except (SAPConcurInvoiceServiceError, MaconomyInvoiceServiceError, httpx.HTTPError) as exc:
         await _save_log(
             session,
+            request_id=request_id,
             status=IntegrationStatus.FAILED,
             stage=stage,
             message=f"Failed to {operation}: {exc}",
@@ -267,7 +288,9 @@ async def sync_sap_concur_invoices(session: DatabaseSession) -> dict[str, Any]:
     lines: list[dict[str, Any]] = []
     invoice_stages: set[ProcessingStage] = set()
     for entry, (invoice, invoice_lines) in zip(pending, results, strict=True):
-        _, invoice_stage, _ = await _log_invoice(session, entry, invoice, invoice_lines)
+        _, invoice_stage, _ = await _log_invoice(
+            session, entry, invoice, invoice_lines, request_id=request_id
+        )
         invoice_stages.add(invoice_stage)
         invoices.append(invoice)
         lines.extend(invoice_lines)
@@ -319,6 +342,7 @@ async def sync_sap_concur_invoices(session: DatabaseSession) -> dict[str, Any]:
 
     await _save_log(
         session,
+        request_id=request_id,
         status=run_status,
         stage=stage,
         message=message,
@@ -339,12 +363,14 @@ async def sync_sap_concur_invoices(session: DatabaseSession) -> dict[str, Any]:
 async def retry_invoice_sync(
     session: DatabaseSession,
     request: RetryInvoiceSyncRequest,
+    request_id: InvoiceExecutionId = None,
 ) -> dict[str, Any]:
     """Retry processing one SAP Concur invoice that is absent from Maconomy."""
     invoice_id = request.invoice_id.strip()
     if not invoice_id:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "invoice_id is required")
 
+    request_id = request_id or uuid.uuid4()
     action = IntegrationAction.RETRY_CREATE
     stage = ProcessingStage.INVOICE_FETCH
     operation = "fetch the invoice from SAP Concur"
@@ -367,6 +393,7 @@ async def retry_invoice_sync(
             message = "This invoice already exists in Maconomy."
             await _save_log(
                 session,
+                request_id=request_id,
                 invoice_id=invoice_id,
                 action=action,
                 status=IntegrationStatus.SKIPPED,
@@ -393,6 +420,7 @@ async def retry_invoice_sync(
             message = f"Unable to {operation}."
         await _save_log(
             session,
+            request_id=request_id,
             invoice_id=invoice_id,
             action=action,
             status=IntegrationStatus.FAILED,
@@ -402,7 +430,9 @@ async def retry_invoice_sync(
         )
         raise HTTPException(status_code, message) from exc
 
-    outcome, _, message = await _log_invoice(session, entry, invoice, lines, action=action)
+    outcome, _, message = await _log_invoice(
+        session, entry, invoice, lines, request_id=request_id, action=action
+    )
     return {
         "invoice_id": invoice_id,
         "status": outcome,

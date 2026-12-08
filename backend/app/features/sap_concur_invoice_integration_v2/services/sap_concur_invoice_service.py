@@ -38,10 +38,6 @@ class SAPConcurInvoiceService:
     # never run unbounded if a NextPage URL misbehaves.
     _MAX_PAGES: ClassVar[int] = 500
 
-    # Fixed digest search cutoff — product decision (not user input).
-    # Concur's real parameter name is camelCase `createDateAfter`
-    # (live-verified; `createddateafter` is rejected with 400).
-    _DIGEST_CREATE_DATE_AFTER: ClassVar[str] = "2026-11-10"
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
@@ -203,8 +199,6 @@ class SAPConcurInvoiceService:
             "Content-Type": "application/x-www-form-urlencoded",
         }
         page_one_params: dict[str, Any] = {
-            # "createDateAfter": self._DIGEST_CREATE_DATE_AFTER,
-            # # "VendorInvoiceNumber": "1223546",
             "approvalStatus": "R_APPR",
             "lastModifiedDateAfter": yesterday.isoformat(),
             "lastModifiedDateBefore": tomorrow.isoformat(),
