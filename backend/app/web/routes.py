@@ -1,5 +1,7 @@
 import uuid
-from datetime import date, timedelta
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
 from typing import Annotated
 from urllib.parse import quote
 
@@ -8,7 +10,7 @@ from fastapi import APIRouter, Depends, Form, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import load_only, selectinload
 
 from app.authentication.dependencies import AuthenticatedUser
 from app.authentication.security import (
@@ -45,6 +47,12 @@ from app.features.sap_concur_invoice_integration_v2.models import (
 )
 from app.features.sap_concur_vendor_integration.models.integration_log import (
     SAPConcurVendorIntegrationLog,
+    VendorIntegrationAction,
+    VendorIntegrationStatus,
+)
+from app.features.sap_concur_vendor_integration.services.integration_log_service import (
+    BATCH_EMPTY_MESSAGE,
+    BATCH_FETCH_FAILURE_PREFIX,
 )
 from app.features.user_activity.models import UserActivityLog
 from app.features.user_activity.services import log_activity
@@ -2260,19 +2268,36 @@ async def integration_logs(
         integration.identifier_unique_name
         == IntegrationServiceIdentifier.MACONOMY_SAP_CONCUR_VENDOR_SYNC.value
     ):
-        log_result = await session.execute(
-            select(SAPConcurVendorIntegrationLog)
+        vendor_log = SAPConcurVendorIntegrationLog
+        log_result = await session.scalars(
+            select(vendor_log)
             .options(
-                selectinload(SAPConcurVendorIntegrationLog.vendor_mapping)
+                load_only(
+                    vendor_log.request_id,
+                    vendor_log.created_on_utc,
+                    vendor_log.action,
+                    vendor_log.status,
+                    vendor_log.sap_concur_vendor_code,
+                    vendor_log.maconomy_vendor_code,
+                    vendor_log.message,
+                )
             )
-            .order_by(SAPConcurVendorIntegrationLog.created_on_utc.desc())
-            .limit(1000)
+            .where(vendor_log.request_id.is_not(None))
+            .order_by(vendor_log.created_on_utc.desc(), vendor_log.id.desc())
         )
-        activity_logs = list(log_result.scalars().all())
-        successful_logs = sum(
-            log.status.value == "SUCCESS" for log in activity_logs
+        executions = _group_vendor_logs(log_result)
+        vendor_counts = {
+            outcome.value.lower(): sum(
+                execution.vendor_counts_by_status[outcome] for execution in executions
+            )
+            for outcome in VendorIntegrationStatus
+        }
+        total_vendors = sum(vendor_counts.values())
+        vendor_success_rate = (
+            round(vendor_counts["success"] / total_vendors * 100, 1)
+            if total_vendors
+            else 0
         )
-        total_logs = len(activity_logs)
 
         return templates.TemplateResponse(
             request=request,
@@ -2281,30 +2306,10 @@ async def integration_logs(
                 "current_user": current_user,
                 "csrf_token": ensure_csrf_token(request),
                 "integration": integration,
-                "activity_logs": activity_logs,
-                "metrics": {
-                    "total_activity": total_logs,
-                    "success_rate": (
-                        round(successful_logs / total_logs * 100, 1)
-                        if total_logs
-                        else 0
-                    ),
-                    "created": sum(
-                        log.status.value == "SUCCESS"
-                        for log in activity_logs
-                    ),
-                    "skipped": sum(
-                        log.status.value == "SKIPPED"
-                        for log in activity_logs
-                    ),
-                    "failed": sum(
-                        log.status.value == "FAILED"
-                        for log in activity_logs
-                    ),
-                    "latest_activity": (
-                        activity_logs[0] if activity_logs else None
-                    ),
-                },
+                "executions": executions,
+                "vendor_counts": vendor_counts,
+                "vendor_success_rate": vendor_success_rate,
+                "utc": UTC,
                 "flash_message": flash_message,
                 "flash_category": flash_category,
             },
@@ -2413,6 +2418,56 @@ async def user_activities(
             "flash_category": flash_category,
         },
     )
+
+
+@dataclass
+class _VendorExecution:
+    is_retry: bool
+    first_log_at: datetime
+    last_log_at: datetime
+    vendor_logs: list[SAPConcurVendorIntegrationLog] = field(default_factory=list)
+    vendor_counts_by_status: dict[VendorIntegrationStatus, int] = field(
+        default_factory=lambda: {outcome: 0 for outcome in VendorIntegrationStatus}
+    )
+    messages: list[SAPConcurVendorIntegrationLog] = field(default_factory=list)
+
+    @property
+    def vendor_count(self) -> int:
+        return len(self.vendor_logs)
+
+
+def _group_vendor_logs(
+    logs: Iterable[SAPConcurVendorIntegrationLog],
+) -> list[_VendorExecution]:
+    """Group newest-first activity by request ID."""
+    executions: dict[uuid.UUID, _VendorExecution] = {}
+    for log in logs:
+        if log.request_id is None:
+            continue
+
+        timestamp = log.created_on_utc.astimezone(UTC)
+        execution = executions.get(log.request_id)
+        if execution is None:
+            execution = _VendorExecution(
+                is_retry=log.action == VendorIntegrationAction.RETRY_CREATE,
+                first_log_at=timestamp,
+                last_log_at=timestamp,
+            )
+            executions[log.request_id] = execution
+        execution.first_log_at = timestamp
+
+        # Vendor errors can also have missing identifiers, such as a blank code.
+        message = log.message or ""
+        if not (log.sap_concur_vendor_code or log.maconomy_vendor_code) and (
+            message == BATCH_EMPTY_MESSAGE
+            or message.startswith(BATCH_FETCH_FAILURE_PREFIX)
+        ):
+            execution.messages.append(log)
+        else:
+            execution.vendor_logs.append(log)
+            execution.vendor_counts_by_status[log.status] += 1
+
+    return list(executions.values())
 
 
 def _detail_count(log: MaconomyCasewareRequestLog, key: str) -> int:

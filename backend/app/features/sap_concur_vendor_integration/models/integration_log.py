@@ -32,6 +32,7 @@ class SAPConcurVendorIntegrationLog(Base):
     __tablename__ = "sap_concur_vendor_integration_logs"
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    request_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True, index=True)
     sap_concur_vendor_mapping_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("sap_concur_vendor_mapping.id"), nullable=True
     )

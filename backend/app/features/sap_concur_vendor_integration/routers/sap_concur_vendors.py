@@ -2,7 +2,7 @@ import uuid
 from typing import Annotated, Any
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
@@ -51,6 +51,7 @@ DatabaseSession = Annotated[AsyncSession, Depends(get_db)]
 async def _safe_create_log(
     session: AsyncSession,
     *,
+    request_id: uuid.UUID,
     mapping_id: uuid.UUID | None,
     sap_concur_vendor_code: str | None,
     maconomy_vendor_code: str | None,
@@ -60,6 +61,7 @@ async def _safe_create_log(
     try:
         await integration_log_service.create_log(
             session,
+            request_id=request_id,
             mapping_id=mapping_id,
             sap_concur_vendor_code=sap_concur_vendor_code,
             maconomy_vendor_code=maconomy_vendor_code,
@@ -89,18 +91,23 @@ async def _safe_create_mapping(
 
 
 @router.post("/sync-vendors-sap-maconomy", response_model=dict[str, Any])
-async def sync_vendors_sap_maconomy(session: DatabaseSession) -> dict[str, Any]:
+async def sync_vendors_sap_maconomy(
+    request: Request, session: DatabaseSession
+) -> dict[str, Any]:
+    request_id = uuid.uuid4()
+    request.state.request_id = request_id
     try:
         sap_vendors = await SAPConcurVendorService().get_approved_vendors()
     except SAPConcurVendorServiceError as exc:
         await _safe_create_log(
             session,
+            request_id=request_id,
             mapping_id=None,
             sap_concur_vendor_code=None,
             maconomy_vendor_code=None,
             status_value=VendorIntegrationStatus.FAILED,
             message=(
-                "Failed to fetch vendors from SAP Concur: "
+                f"{integration_log_service.BATCH_FETCH_FAILURE_PREFIX} "
                 f"{str(exc)[:1000]}"
             ),
         )
@@ -118,11 +125,12 @@ async def sync_vendors_sap_maconomy(session: DatabaseSession) -> dict[str, Any]:
     if not concur_vendors:
         await _safe_create_log(
             session,
+            request_id=request_id,
             mapping_id=None,
             sap_concur_vendor_code=None,
             maconomy_vendor_code=None,
             status_value=VendorIntegrationStatus.SKIPPED,
-            message="No vendors fetched from concur",
+            message=integration_log_service.BATCH_EMPTY_MESSAGE,
         )
         return {"vendors": []}
 
@@ -137,6 +145,7 @@ async def sync_vendors_sap_maconomy(session: DatabaseSession) -> dict[str, Any]:
                 vendor_code = str(vendor.get("VendorCode") or "").strip()
                 await _safe_create_log(
                     session,
+                    request_id=request_id,
                     mapping_id=None,
                     sap_concur_vendor_code=vendor_code or None,
                     maconomy_vendor_code=None,
@@ -169,6 +178,7 @@ async def sync_vendors_sap_maconomy(session: DatabaseSession) -> dict[str, Any]:
             if vendor_code and vendor_code in existing_codes:
                 await _safe_create_log(
                     session,
+                    request_id=request_id,
                     mapping_id=None,
                     sap_concur_vendor_code=vendor_code,
                     maconomy_vendor_code=vendor_code,
@@ -203,6 +213,7 @@ async def sync_vendors_sap_maconomy(session: DatabaseSession) -> dict[str, Any]:
                 )
                 await _safe_create_log(
                     session,
+                    request_id=request_id,
                     mapping_id=mapping_id,
                     sap_concur_vendor_code=vendor_code or None,
                     maconomy_vendor_code=created_code or None,
@@ -220,6 +231,7 @@ async def sync_vendors_sap_maconomy(session: DatabaseSession) -> dict[str, Any]:
             except MaconomyServiceError as exc:
                 await _safe_create_log(
                     session,
+                    request_id=request_id,
                     mapping_id=None,
                     sap_concur_vendor_code=vendor_code or None,
                     maconomy_vendor_code=None,
@@ -240,10 +252,13 @@ async def sync_vendors_sap_maconomy(session: DatabaseSession) -> dict[str, Any]:
 
 @router.post("/retry-vendor-sync", response_model=dict[str, Any])
 async def retry_vendor_sync(
+    http_request: Request,
     session: DatabaseSession,
     request: RetryVendorSyncRequest,
 ) -> dict[str, Any]:
     """Retry-resume a single SAP Concur vendor into Maconomy."""
+    request_id = uuid.uuid4()
+    http_request.state.request_id = request_id
     vendor_code = request.vendor_code.strip()
     if not vendor_code:
         raise HTTPException(
@@ -251,5 +266,5 @@ async def retry_vendor_sync(
             detail="vendor_code is required",
         )
     return await retry_vendor_sync_service.retry_vendor_sync(
-        session, vendor_code=vendor_code
+        session, vendor_code=vendor_code, request_id=request_id
     )

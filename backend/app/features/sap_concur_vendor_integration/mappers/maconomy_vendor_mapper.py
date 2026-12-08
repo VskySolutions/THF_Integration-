@@ -73,7 +73,6 @@ def map_concur_vendor_to_maconomy_vendor_card(
             sap_vendor.get("ContactEmail") or ""
         ).strip(),
         "telephone": str(sap_vendor.get("ContactPhoneNumber") or "").strip(),
-        # "companynumber": "100",
         "vatnumber": vat_number,
         "cnrnumber": vat_number if vat_number else "-",
         "disclosable": True,

@@ -35,7 +35,6 @@ class SAPConcurVendorService:
         "ContactEmail",
         "ContactPhoneNumber",
         "PaymentMethodType",
-        "TaxID"
     )
 
     def __init__(self, settings: Settings | None = None) -> None:
