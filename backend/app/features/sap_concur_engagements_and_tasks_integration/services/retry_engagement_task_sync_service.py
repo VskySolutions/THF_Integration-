@@ -52,6 +52,7 @@ _PARTIAL_STATUS = "PARTIAL_SUCCESS"
 async def _safe_retry_log(
     session: AsyncSession,
     *,
+    request_id: uuid.UUID,
     mapping_id: uuid.UUID | None,
     maconomy_jobnumber: str,
     maconomy_tasknumber: str,
@@ -62,6 +63,7 @@ async def _safe_retry_log(
     try:
         await integration_log_service.create_log(
             session,
+            request_id=request_id,
             mapping_id=mapping_id,
             maconomy_jobnumber=maconomy_jobnumber,
             maconomy_tasknumber=maconomy_tasknumber,
@@ -130,6 +132,7 @@ async def retry_engagement_task_sync(
     session: AsyncSession,
     *,
     engagement_no: str,
+    request_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
     """Retry one Maconomy engagement (and its unmapped tasks) into Concur.
 
@@ -148,15 +151,19 @@ async def retry_engagement_task_sync(
             detail="engagement_no is required",
         )
 
+    if request_id is None:
+        request_id = uuid.uuid4()
+
     try:
         return await _run_retry_engagement_task_sync(
-            session, engagement_no=normalized_code
+            session, engagement_no=normalized_code, request_id=request_id
         )
     except HTTPException:
         raise
     except Exception as exc:
         await _safe_retry_log(
             session,
+            request_id=request_id,
             mapping_id=None,
             maconomy_jobnumber=normalized_code,
             maconomy_tasknumber="",
@@ -170,6 +177,7 @@ async def _run_retry_engagement_task_sync(
     session: AsyncSession,
     *,
     engagement_no: str,
+    request_id: uuid.UUID,
 ) -> dict[str, Any]:
     async with httpx.AsyncClient(timeout=_RETRY_TIMEOUT_SECONDS) as client:
         maconomy_service = MaconomyService(client)
@@ -178,6 +186,7 @@ async def _run_retry_engagement_task_sync(
         except MaconomyServiceError as exc:
             await _safe_retry_log(
                 session,
+                request_id=request_id,
                 mapping_id=None,
                 maconomy_jobnumber=engagement_no,
                 maconomy_tasknumber="",
@@ -198,6 +207,7 @@ async def _run_retry_engagement_task_sync(
         except MaconomyServiceError as exc:
             await _safe_retry_log(
                 session,
+                request_id=request_id,
                 mapping_id=None,
                 maconomy_jobnumber=engagement_no,
                 maconomy_tasknumber="",
@@ -215,6 +225,7 @@ async def _run_retry_engagement_task_sync(
         if job is None:
             await _safe_retry_log(
                 session,
+                request_id=request_id,
                 mapping_id=None,
                 maconomy_jobnumber=engagement_no,
                 maconomy_tasknumber="",
@@ -242,6 +253,7 @@ async def _run_retry_engagement_task_sync(
         except MaconomyServiceError as exc:
             await _safe_retry_log(
                 session,
+                request_id=request_id,
                 mapping_id=None,
                 maconomy_jobnumber=jobnumber,
                 maconomy_tasknumber="",
@@ -259,6 +271,7 @@ async def _run_retry_engagement_task_sync(
     if not tasks:
         await _safe_retry_log(
             session,
+            request_id=request_id,
             mapping_id=None,
             maconomy_jobnumber=jobnumber,
             maconomy_tasknumber="",
@@ -318,6 +331,7 @@ async def _run_retry_engagement_task_sync(
             )
         await _safe_retry_log(
             session,
+            request_id=request_id,
             mapping_id=None,
             maconomy_jobnumber=skipped_jobnumber,
             maconomy_tasknumber=skipped_tasknumber,
@@ -358,6 +372,7 @@ async def _run_retry_engagement_task_sync(
         for failed_jobnumber in sent_engagements:
             await _safe_retry_log(
                 session,
+                request_id=request_id,
                 mapping_id=None,
                 maconomy_jobnumber=failed_jobnumber,
                 maconomy_tasknumber="",
@@ -369,6 +384,7 @@ async def _run_retry_engagement_task_sync(
         for failed_jobnumber, failed_tasknumber in sent_tasks:
             await _safe_retry_log(
                 session,
+                request_id=request_id,
                 mapping_id=None,
                 maconomy_jobnumber=failed_jobnumber,
                 maconomy_tasknumber=failed_tasknumber,
@@ -422,6 +438,7 @@ async def _run_retry_engagement_task_sync(
             )
             await _safe_retry_log(
                 session,
+                request_id=request_id,
                 mapping_id=None,
                 maconomy_jobnumber=sent_jobnumber,
                 maconomy_tasknumber="",
@@ -438,6 +455,7 @@ async def _run_retry_engagement_task_sync(
         )
         await _safe_retry_log(
             session,
+            request_id=request_id,
             mapping_id=mapping_id,
             maconomy_jobnumber=sent_jobnumber,
             maconomy_tasknumber="",
@@ -455,6 +473,7 @@ async def _run_retry_engagement_task_sync(
             )
             await _safe_retry_log(
                 session,
+                request_id=request_id,
                 mapping_id=None,
                 maconomy_jobnumber=sent_jobnumber,
                 maconomy_tasknumber=sent_tasknumber,
@@ -472,6 +491,7 @@ async def _run_retry_engagement_task_sync(
         )
         await _safe_retry_log(
             session,
+            request_id=request_id,
             mapping_id=mapping_id,
             maconomy_jobnumber=sent_jobnumber,
             maconomy_tasknumber=sent_tasknumber,

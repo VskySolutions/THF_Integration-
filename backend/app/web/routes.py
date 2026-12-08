@@ -36,7 +36,14 @@ from app.features.sap_concur_employee_integration.models.employee_sync_tracking 
     EmployeeSyncLog,
 )
 from app.features.sap_concur_engagements_and_tasks_integration.models.integration_log import (
+    EngagementTaskIntegrationAction,
+    EngagementTaskIntegrationStatus,
     SAPConcurEngagementTaskIntegrationLog,
+)
+from app.features.sap_concur_engagements_and_tasks_integration.services.integration_log_service import (
+    RUN_EMPTY_MESSAGE,
+    RUN_FETCH_FAILURE_MESSAGE,
+    RUN_LEVEL_CODE,
 )
 from app.features.sap_concur_integration.models import SAPConcurIntegrationLog
 from app.features.sap_concur_invoice_integration.models import (
@@ -1357,19 +1364,22 @@ async def retry_sap_concur_engagement(
         )
         _set_flash(
             request,
-            _internal_api_error(payload, response.status_code),
+            f"Engagement retry failed (HTTP {response.status_code}). "
+            "See execution history for the result.",
             "danger",
         )
         return redirect
 
     retry_status = str(payload.get("status") or "FAILED").upper()
-    retry_message = str(
-        payload.get("message")
-        or (
-            "SAP Concur engagement "
-            f"{normalized_engagement_no} retry completed."
-        )
-    )
+    retry_message = {
+        "SUCCESS": f"Engagement {normalized_engagement_no} retry completed.",
+        "SKIPPED": (
+            f"Engagement {normalized_engagement_no} and its tasks were already synced."
+        ),
+        "PARTIAL_SUCCESS": (
+            f"Engagement {normalized_engagement_no} retry completed with failures."
+        ),
+    }.get(retry_status, f"Engagement {normalized_engagement_no} retry failed.")
     activity_status = {
         "SUCCESS": "SUCCESS",
         "SKIPPED": "SUCCESS",
@@ -2167,21 +2177,36 @@ async def integration_logs(
     if integration.identifier_unique_name == (
         IntegrationServiceIdentifier.MACONOMY_SAP_CONCUR_ENGAGEMENTS_AND_TASKS_SYNC
     ).value:
-        log_result = await session.execute(
-            select(SAPConcurEngagementTaskIntegrationLog)
+        log = SAPConcurEngagementTaskIntegrationLog
+        recent_requests = (
+            select(log.request_id)
+            .where(log.request_id.is_not(None))
+            .group_by(log.request_id)
+            .order_by(func.max(log.created_on_utc).desc(), log.request_id.desc())
+            .limit(1000)
+            .subquery()
+        )
+        log_result = await session.scalars(
+            select(log)
+            .join(recent_requests, recent_requests.c.request_id == log.request_id)
             .options(
-                selectinload(
-                    SAPConcurEngagementTaskIntegrationLog.engagement_task_mapping
+                load_only(
+                    log.request_id,
+                    log.created_on_utc,
+                    log.action,
+                    log.status,
+                    log.maconomy_jobnumber,
+                    log.maconomy_tasknumber,
+                    log.message,
                 )
             )
-            .order_by(SAPConcurEngagementTaskIntegrationLog.created_on_utc.desc())
-            .limit(1000)
+            .order_by(log.created_on_utc.desc(), log.request_id.desc(), log.id.desc())
         )
-        activity_logs = list(log_result.scalars().all())
-        successful_logs = sum(
-            log.status.value == "SUCCESS" for log in activity_logs
+        executions = _group_engagement_task_logs(log_result)
+        total_executions = len(executions)
+        successful_executions = sum(
+            execution.status == "SUCCESS" for execution in executions
         )
-        total_logs = len(activity_logs)
         return templates.TemplateResponse(
             request=request,
             name="sap_concur_engagement_task_dashboard.html",
@@ -2189,25 +2214,19 @@ async def integration_logs(
                 "current_user": current_user,
                 "csrf_token": ensure_csrf_token(request),
                 "integration": integration,
-                "activity_logs": activity_logs,
+                "executions": executions,
                 "metrics": {
-                    "total_activity": total_logs,
+                    "total_executions": total_executions,
                     "success_rate": (
-                        round(successful_logs / total_logs * 100, 1)
-                        if total_logs
+                        round(successful_executions / total_executions * 100, 1)
+                        if total_executions
                         else 0
                     ),
-                    "synced": sum(
-                        log.status.value == "SUCCESS"
-                        for log in activity_logs
-                    ),
+                    "synced": successful_executions,
                     "failed": sum(
-                        log.status.value == "FAILED"
-                        for log in activity_logs
+                        execution.status == "FAILED" for execution in executions
                     ),
-                    "latest_activity": (
-                        activity_logs[0] if activity_logs else None
-                    ),
+                    "latest_execution": executions[0] if executions else None,
                 },
                 "flash_message": flash_message,
                 "flash_category": flash_category,
@@ -2418,6 +2437,121 @@ async def user_activities(
             "flash_category": flash_category,
         },
     )
+
+
+def _engagement_task_status(statuses: set[EngagementTaskIntegrationStatus]) -> str:
+    succeeded = EngagementTaskIntegrationStatus.SUCCESS in statuses
+    if EngagementTaskIntegrationStatus.FAILED in statuses:
+        return "PARTIAL_SUCCESS" if succeeded else "FAILED"
+    return "SUCCESS" if succeeded else "SKIPPED"
+
+
+def _engagement_task_result(log: SAPConcurEngagementTaskIntegrationLog) -> str:
+    if log.status == EngagementTaskIntegrationStatus.SUCCESS:
+        return "Created in SAP Concur."
+    if log.status == EngagementTaskIntegrationStatus.SKIPPED:
+        return "Already synced."
+
+    message = log.message or ""
+    if message.startswith("Failed to authenticate with Maconomy:"):
+        return "Unable to authenticate with Maconomy."
+    if message.startswith("Failed to fetch engagement from Maconomy:"):
+        return "Unable to retrieve the engagement from Maconomy."
+    if message.startswith("Failed to fetch tasks from Maconomy:"):
+        return "Unable to retrieve tasks from Maconomy."
+    if message.endswith(" not found in Maconomy"):
+        return "Engagement not found in Maconomy."
+    if message.startswith("No approved tasks found for engagement "):
+        return "No approved tasks found."
+    if message.startswith("Retry processing failed:"):
+        return "Retry processing failed."
+    return "Creation in SAP Concur failed."
+
+
+@dataclass(frozen=True)
+class _TaskOutcome:
+    number: str
+    status: str
+    result: str
+
+
+@dataclass
+class _EngagementOutcome:
+    statuses: set[EngagementTaskIntegrationStatus] = field(default_factory=set)
+    tasks: list[_TaskOutcome] = field(default_factory=list)
+    engagement_result: str | None = None
+
+    @property
+    def status(self) -> str:
+        return _engagement_task_status(self.statuses)
+
+    @property
+    def result(self) -> str:
+        task_label = "task" if len(self.tasks) == 1 else "tasks"
+        summary = f"{len(self.tasks)} {task_label} processed."
+        if self.engagement_result:
+            return f"{self.engagement_result} {summary}"
+        return summary
+
+
+@dataclass
+class _EngagementTaskExecution:
+    last_log_at: datetime
+    is_retry: bool
+    statuses: set[EngagementTaskIntegrationStatus] = field(default_factory=set)
+    engagements: dict[str, _EngagementOutcome] = field(default_factory=dict)
+    message: str | None = None
+
+    @property
+    def status(self) -> str:
+        return _engagement_task_status(self.statuses)
+
+    @property
+    def result(self) -> str:
+        if self.message:
+            return self.message
+        count = len(self.engagements)
+        label = "engagement" if count == 1 else "engagements"
+        return f"{count} {label} processed."
+
+
+def _group_engagement_task_logs(
+    logs: Iterable[SAPConcurEngagementTaskIntegrationLog],
+) -> list[_EngagementTaskExecution]:
+    executions: dict[uuid.UUID, _EngagementTaskExecution] = {}
+    for log in logs:
+        if log.request_id is None:
+            continue
+        execution = executions.get(log.request_id)
+        if execution is None:
+            execution = _EngagementTaskExecution(
+                last_log_at=log.created_on_utc.astimezone(UTC),
+                is_retry=log.action == EngagementTaskIntegrationAction.RETRY_CREATE,
+            )
+            executions[log.request_id] = execution
+        execution.statuses.add(log.status)
+
+        if log.maconomy_jobnumber == log.maconomy_tasknumber == RUN_LEVEL_CODE:
+            execution.message = (
+                RUN_EMPTY_MESSAGE
+                if log.status == EngagementTaskIntegrationStatus.SKIPPED
+                else RUN_FETCH_FAILURE_MESSAGE
+            )
+            continue
+
+        engagement = execution.engagements.setdefault(
+            log.maconomy_jobnumber, _EngagementOutcome()
+        )
+        engagement.statuses.add(log.status)
+        result = _engagement_task_result(log)
+        if log.maconomy_tasknumber:
+            engagement.tasks.append(
+                _TaskOutcome(log.maconomy_tasknumber, log.status.value, result)
+            )
+        elif engagement.engagement_result is None:
+            engagement.engagement_result = result
+
+    return list(executions.values())
 
 
 @dataclass
