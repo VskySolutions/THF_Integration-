@@ -15,6 +15,7 @@ from app.features.integration_services.services.integration_service import (
 )
 from app.features.paycor_integration.constants import (
     EmpVendorCreationStatus,
+    EmployeeDimensionsAssignmentStatus,
     IntegrationAction,
     IntegrationStatus,
     PurposeCreationStatus,
@@ -27,6 +28,12 @@ from app.features.paycor_integration.mappers import (
     map_annual_hours_to_fixed_working_time,
     map_paycor_employee,
     map_paycor_primary_address,
+)
+from app.features.paycor_integration.mappers.employee_mapper import (
+    resolve_department_entity,
+)
+from app.features.paycor_integration.models.employee_mapping_log import (
+    PaycorEmployeeMappingLog,
 )
 from app.features.paycor_integration.services import (
     employee_mapping_service,
@@ -113,6 +120,7 @@ SKIPPABLE_MACONOMY_UPDATE_FIELDS = frozenset(
         "remark5",
         "specification4name",
         "superioremployee",
+        "absenceapprover",
         "text10",
     }
 ) | ADDRESS_UPDATE_FIELDS | FIXED_WORKING_TIME_UPDATE_FIELDS
@@ -177,6 +185,7 @@ class PaycorEmployeeSyncService:
 
         (
             entities_by_description,
+            active_entities_by_code,
             specification4_by_description,
             country_lookups,
             employee_types_by_description,
@@ -259,6 +268,9 @@ class PaycorEmployeeSyncService:
                         entities_by_description=(
                             entities_by_description
                         ),
+                        active_entities_by_code=(
+                            active_entities_by_code
+                        ),
                         specification4_by_description=(
                             specification4_by_description
                         ),
@@ -333,6 +345,7 @@ class PaycorEmployeeSyncService:
 
         (
             entities_by_description,
+            active_entities_by_code,
             specification4_by_description,
             country_lookups,
             employee_types_by_description,
@@ -344,6 +357,9 @@ class PaycorEmployeeSyncService:
                 employee,
                 entities_by_description=(
                     entities_by_description
+                ),
+                active_entities_by_code=(
+                    active_entities_by_code
                 ),
                 specification4_by_description=(
                     specification4_by_description
@@ -438,6 +454,7 @@ class PaycorEmployeeSyncService:
 
         (
             entities_by_description,
+            active_entities_by_code,
             specification4_by_description,
             country_lookups,
             employee_types_by_description,
@@ -449,6 +466,9 @@ class PaycorEmployeeSyncService:
                 employee,
                 entities_by_description=(
                     entities_by_description
+                ),
+                active_entities_by_code=(
+                    active_entities_by_code
                 ),
                 specification4_by_description=(
                     specification4_by_description
@@ -598,6 +618,7 @@ class PaycorEmployeeSyncService:
 
         (
             entities_by_description,
+            active_entities_by_code,
             specification4_by_description,
             country_lookups,
             employee_types_by_description,
@@ -729,6 +750,9 @@ class PaycorEmployeeSyncService:
                         employee,
                         entities_by_description=(
                             entities_by_description
+                        ),
+                        active_entities_by_code=(
+                            active_entities_by_code
                         ),
                         specification4_by_description=(
                             specification4_by_description
@@ -882,6 +906,7 @@ class PaycorEmployeeSyncService:
         dict[str, str],
         dict[str, str],
         dict[str, str],
+        MaconomyCountryLookups,
         dict[str, str],
     ]:
         """Load Maconomy employee reference values once."""
@@ -968,35 +993,26 @@ class PaycorEmployeeSyncService:
         employee: dict[str, Any],
         *,
         entities_by_description: dict[str, str],
+        active_entities_by_code: dict[str, str],
         specification4_by_description: dict[str, str],
         employee_types_by_description: dict[str, str],
     ) -> dict[str, Any]:
         resolved_employee = dict(employee)
 
-        department_description = (
-            cls._normalize_reference_description(
-                employee.get("department")
+        try:
+            entity_code = resolve_department_entity(
+                employee.get("departmentNumber"),
+                active_entities_by_code=(
+                    active_entities_by_code
+                ),
+                entities_by_description=(
+                    entities_by_description
+                ),
             )
-        )
-
-        if department_description is None:
+        except ValueError as exc:
             raise PaycorEmployeeSyncServiceError(
-                "Paycor department is required for "
-                "Maconomy Entity mapping"
-            )
-
-        entity_code = entities_by_description.get(
-            cls._reference_lookup_key(
-                department_description
-            )
-        )
-
-        if entity_code is None:
-            raise PaycorEmployeeSyncServiceError(
-                "No active Maconomy Entity matches "
-                "Paycor department description "
-                f"{department_description!r}"
-            )
+                str(exc)
+            ) from exc
 
         resolved_employee[
             "maconomyEntityName"
@@ -1243,7 +1259,7 @@ class PaycorEmployeeSyncService:
                     )
                 )
 
-            await (
+            mapping = await (
                 employee_mapping_service
                 .complete_mapping(
                     session,
@@ -1257,6 +1273,24 @@ class PaycorEmployeeSyncService:
                 )
             )
 
+            await (
+                employee_mapping_service
+                .store_user_creation_source(
+                    session,
+                    mapping,
+                    paycor_user_type=employee.get(
+                        "userType"
+                    ),
+                    paycor_termination_date=(
+                        self._parse_termination_date(
+                            employee.get(
+                                "terminationDate"
+                            )
+                        )
+                    ),
+                )
+            )
+
             message = (
                 "Employee already exists in Maconomy; "
                 "mapping reconciled and creation skipped"
@@ -1265,15 +1299,30 @@ class PaycorEmployeeSyncService:
             mapping.is_emp_vendor_created = (
                 EmpVendorCreationStatus.SKIPPED
             )
-            mapping.is_spec5_created = (
-                Spec5CreationStatus.SKIPPED
-            )
-            mapping.is_purpose_created = (
-                PurposeCreationStatus.SKIPPED
-            )
+            if mapping.is_spec5_created != Spec5CreationStatus.SUCCESS:
+                mapping.is_spec5_created = Spec5CreationStatus.SKIPPED
+            if mapping.is_purpose_created != PurposeCreationStatus.SUCCESS:
+                mapping.is_purpose_created = PurposeCreationStatus.SKIPPED
             mapping.is_sap_concur_created = (
                 SAPConcurUserCreationStatus.SKIPPED
             )
+
+            if (
+                mapping.employee_dimensions_assignment_status
+                != EmployeeDimensionsAssignmentStatus.SUCCESS
+                and mapping.is_spec5_created == Spec5CreationStatus.SUCCESS
+                and mapping.is_purpose_created == PurposeCreationStatus.SUCCESS
+            ):
+                assignment_message = await self._assign_employee_dimensions(
+                    session,
+                    mapping=mapping,
+                    employee_number=matched_maconomy_employee_number,
+                    paycor_employee_id=paycor_employee_id,
+                    paycor_employee_number=paycor_employee_number,
+                    legal_entity_id=legal_entity_id,
+                )
+                if assignment_message:
+                    message = f"{message}; {assignment_message}"
 
             await self._write_log(
                 session,
@@ -1548,7 +1597,7 @@ class PaycorEmployeeSyncService:
 
             # Complete or repair the existing mapping only
             # after Maconomy creation succeeds.
-            await (
+            mapping = await (
                 employee_mapping_service
                 .complete_mapping(
                     session,
@@ -1558,6 +1607,24 @@ class PaycorEmployeeSyncService:
                     ),
                     maconomy_employee_number=(
                         maconomy_employee_number
+                    ),
+                )
+            )
+
+            await (
+                employee_mapping_service
+                .store_user_creation_source(
+                    session,
+                    mapping,
+                    paycor_user_type=employee.get(
+                        "userType"
+                    ),
+                    paycor_termination_date=(
+                        self._parse_termination_date(
+                            employee.get(
+                                "terminationDate"
+                            )
+                        )
                     ),
                 )
             )
@@ -1731,6 +1798,15 @@ class PaycorEmployeeSyncService:
                 )
             )
 
+            if (
+                str(created_spec5.get("specification5name") or "").strip()
+                != maconomy_employee_number
+            ):
+                raise ValueError(
+                    "Specification 5 creation returned a different name "
+                    f"for Employee {maconomy_employee_number}"
+                )
+
             await Specification5LogService.record_specification5_result(
                 session,
                 mapping=mapping,
@@ -1774,6 +1850,15 @@ class PaycorEmployeeSyncService:
                 )
             )
 
+            if (
+                str(created_purpose.get("purposename") or "").strip()
+                != maconomy_employee_number
+            ):
+                raise ValueError(
+                    "Purpose creation returned a different name "
+                    f"for Employee {maconomy_employee_number}"
+                )
+
             await PurposeLogService.record_purpose_result(
                 session,
                 mapping=mapping,
@@ -1803,6 +1888,21 @@ class PaycorEmployeeSyncService:
                 status=PurposeCreationStatus.FAILURE,
                 error_message=purpose_failure_message,
             )
+
+        if (
+            mapping.is_spec5_created == Spec5CreationStatus.SUCCESS
+            and mapping.is_purpose_created == PurposeCreationStatus.SUCCESS
+        ):
+            assignment_message = await self._assign_employee_dimensions(
+                session,
+                mapping=mapping,
+                employee_number=maconomy_employee_number,
+                paycor_employee_id=paycor_employee_id,
+                paycor_employee_number=paycor_employee_number,
+                legal_entity_id=legal_entity_id,
+            )
+            if assignment_message:
+                message_notes.append(assignment_message)
 
         # SAP Concur user creation. Runs only for freshly created
         # employees; a failure must never fail the already-created employee record.
@@ -1887,9 +1987,9 @@ class PaycorEmployeeSyncService:
             is not None
         ):
             message_notes.append(
-                "superior employee "
+                "superior employee and absence approver "
                 f"{skipped_manager_employee_number} "
-                "was not assigned because it does "
+                "were not assigned because the manager does "
                 "not exist in Maconomy"
             )
 
@@ -1933,6 +2033,93 @@ class PaycorEmployeeSyncService:
             maconomy_employee_number,
             message,
         )
+
+    async def _assign_employee_dimensions(
+        self,
+        session: AsyncSession,
+        *,
+        mapping: PaycorEmployeeMappingLog,
+        employee_number: str,
+        paycor_employee_id: uuid.UUID,
+        paycor_employee_number: str,
+        legal_entity_id: int,
+    ) -> str | None:
+        """Assign existing dimensions; retry without creating any records."""
+
+        if (
+            mapping.is_spec5_created != Spec5CreationStatus.SUCCESS
+            or mapping.is_purpose_created != PurposeCreationStatus.SUCCESS
+        ):
+            return None
+
+        spec5_name = str(mapping.maconomy_spec5_name or "").strip()
+        purpose_name = str(mapping.maconomy_purpose_name or "").strip()
+        employee_number = str(employee_number).strip()
+
+        mapping.employee_dimensions_assignment_status = (
+            EmployeeDimensionsAssignmentStatus.PENDING
+        )
+        mapping.employee_dimensions_assignment_error = None
+        await session.commit()
+
+        try:
+            if (
+                not employee_number
+                or str(mapping.maconomy_employee_number or "").strip()
+                != employee_number
+                or spec5_name != employee_number
+                or purpose_name != employee_number
+            ):
+                raise ValueError(
+                    "Specification 5 and Purpose names must match "
+                    "the mapped Maconomy Employee number"
+                )
+
+            await self.maconomy_service.assign_employee_dimensions(
+                employee_number=employee_number,
+                specification5_name=spec5_name,
+                purpose_name=purpose_name,
+            )
+        except Exception as exc:  # Do not fail the already-created Employee.
+            message = (
+                f"Dimensions created; failed to update Employee "
+                f"{employee_number}: {exc}"
+            )
+            mapping.employee_dimensions_assignment_status = (
+                EmployeeDimensionsAssignmentStatus.FAILED
+            )
+            mapping.employee_dimensions_assignment_error = str(exc)
+            await self._write_log(
+                session,
+                mapping_id=mapping.id,
+                paycor_employee_id=paycor_employee_id,
+                paycor_employee_number=paycor_employee_number,
+                legal_entity_id=legal_entity_id,
+                status=IntegrationStatus.FAILED,
+                action=IntegrationAction.UPDATE,
+                message=message,
+            )
+            return message
+
+        mapping.employee_dimensions_assignment_status = (
+            EmployeeDimensionsAssignmentStatus.SUCCESS
+        )
+        mapping.employee_dimensions_assignment_error = None
+        message = (
+            f"Dimensions created and updated on Employee "
+            f"{employee_number} successfully"
+        )
+        await self._write_log(
+            session,
+            mapping_id=mapping.id,
+            paycor_employee_id=paycor_employee_id,
+            paycor_employee_number=paycor_employee_number,
+            legal_entity_id=legal_entity_id,
+            status=IntegrationStatus.SUCCESS,
+            action=IntegrationAction.UPDATE,
+            message=message,
+        )
+        return message
 
     async def _reconcile_existing_employee_mapping(
         self,
@@ -2181,6 +2368,19 @@ class PaycorEmployeeSyncService:
                 maconomy_employee_number,
                 message,
             )
+
+        mapping = await (
+            employee_mapping_service
+            .update_termination_date(
+                session,
+                mapping,
+                paycor_termination_date=(
+                    self._parse_termination_date(
+                        employee.get("terminationDate")
+                    )
+                ),
+            )
+        )
 
         try:
             (
@@ -2717,6 +2917,32 @@ class PaycorEmployeeSyncService:
             today,
             today - timedelta(days=1),
         }
+
+    @staticmethod
+    def _parse_termination_date(
+        value: Any,
+    ) -> date | None:
+        if value is None:
+            return None
+
+        if isinstance(value, datetime):
+            return value.date()
+
+        if isinstance(value, date):
+            return value
+
+        if not isinstance(value, str) or not value.strip():
+            return None
+
+        try:
+            return date.fromisoformat(
+                value.strip()[:10]
+            )
+
+        except ValueError as exc:
+            raise PaycorEmployeeSyncServiceError(
+                "Paycor termination date is invalid"
+            ) from exc
 
     @staticmethod
     def _parse_uuid(

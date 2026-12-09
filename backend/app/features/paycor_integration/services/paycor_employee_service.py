@@ -146,6 +146,33 @@ class PaycorService:
 
         return await self._retrieve_employee_data()
 
+    async def get_user_source_employees(
+        self,
+    ) -> list[dict[str, Any]]:
+        """Return active employees needed for User integration."""
+
+        try:
+            async with httpx.AsyncClient(
+                timeout=self.timeout
+            ) as client:
+                access_token = await self._get_access_token(
+                    client
+                )
+
+                return await self._get_all_employees(
+                    client,
+                    access_token,
+                )
+
+        except PaycorServiceError:
+            raise
+
+        except httpx.HTTPError as exc:
+            raise PaycorServiceError(
+                "Unable to retrieve User source employees "
+                "from Paycor"
+            ) from exc
+
     async def get_creation_custom_fields_by_employee_ids(
         self,
         employee_ids: list[str],
@@ -205,6 +232,7 @@ class PaycorService:
                         return employee_id, {
                             "billRateDescription": None,
                             "skillLevel": None,
+                            "userType": None,
                             "_error": (
                                 "Unable to retrieve Paycor custom "
                                 f"fields: {exc}"
@@ -219,6 +247,10 @@ class PaycorService:
                         "skill level": (
                             "skillLevel",
                             "Skill Level",
+                        ),
+                        "user type": (
+                            "userType",
+                            "User Type",
                         ),
                     }
                     values_by_field: dict[
@@ -293,6 +325,92 @@ class PaycorService:
             )
 
         return dict(results)
+
+    async def get_legal_entity_custom_fields(
+        self,
+        *,
+        legal_entity_id: int,
+        field_names: list[str],
+    ) -> list[dict[str, Any]]:
+        """Return selected custom fields for one legal entity."""
+
+        if (
+            isinstance(legal_entity_id, bool)
+            or not isinstance(legal_entity_id, int)
+            or legal_entity_id <= 0
+        ):
+            raise PaycorServiceError(
+                "Paycor legal entity ID must be a positive integer"
+            )
+
+        normalized_field_names: list[str] = []
+        seen_field_names: set[str] = set()
+
+        for field_name in field_names:
+            if not isinstance(field_name, str):
+                raise PaycorServiceError(
+                    "Paycor custom field name must be a string"
+                )
+
+            normalized_field_name = " ".join(
+                field_name.split()
+            )
+
+            if not normalized_field_name:
+                raise PaycorServiceError(
+                    "Paycor custom field name is required"
+                )
+
+            field_name_key = normalized_field_name.casefold()
+
+            if field_name_key in seen_field_names:
+                continue
+
+            seen_field_names.add(field_name_key)
+            normalized_field_names.append(
+                normalized_field_name
+            )
+
+        if not normalized_field_names:
+            raise PaycorServiceError(
+                "At least one Paycor custom field name is required"
+            )
+
+        url = (
+            f"{self.settings.paycor_url.rstrip('/')}"
+            f"/v1/legalentities/{legal_entity_id}/customfields"
+        )
+        payload = {
+            "filters": [
+                {"fieldName": field_name}
+                for field_name in normalized_field_names
+            ]
+        }
+
+        try:
+            async with httpx.AsyncClient(
+                timeout=self.timeout
+            ) as client:
+                access_token = await self._get_access_token(
+                    client
+                )
+
+                return await self._post_all_paginated_records(
+                    client=client,
+                    access_token=access_token,
+                    initial_url=url,
+                    payload=payload,
+                    resource_name="legal entity custom field",
+                )
+
+        except PaycorServiceError:
+            raise
+
+        except httpx.HTTPError as exc:
+            raise PaycorServiceError(
+                "Unable to retrieve legal entity custom fields "
+                "from Paycor"
+            ) from exc
     
     async def _map_employee_records(
         self,
@@ -867,6 +985,11 @@ class PaycorService:
                 if isinstance(custom_field_data, dict)
                 else None
             ),
+            "userType": (
+                custom_field_data.get("userType")
+                if isinstance(custom_field_data, dict)
+                else None
+            ),
             "customFieldsError": (
                 custom_field_data.get("_error")
                 if isinstance(custom_field_data, dict)
@@ -1028,6 +1151,95 @@ class PaycorService:
                     initial_url=initial_url,
                     initial_params=initial_params,
                 )
+            )
+
+            if cursor in seen_cursors:
+                raise PaycorServiceError(
+                    f"Paycor {resource_name} pagination "
+                    "returned a repeated cursor"
+                )
+
+            seen_cursors.add(cursor)
+
+        raise PaycorServiceError(
+            f"Paycor {resource_name} pagination "
+            "exceeded the maximum page limit"
+        )
+
+    async def _post_all_paginated_records(
+        self,
+        *,
+        client: httpx.AsyncClient,
+        access_token: str,
+        initial_url: str,
+        payload: dict[str, Any],
+        resource_name: str,
+    ) -> list[dict[str, Any]]:
+        """Retrieve all pages from a Paycor POST list endpoint."""
+
+        url = initial_url
+        params: list[tuple[str, str]] | None = None
+        records: list[dict[str, Any]] = []
+        seen_cursors: set[str] = set()
+        headers = self._get_api_headers(access_token)
+
+        for _ in range(self.max_pages):
+            response = await client.post(
+                url,
+                headers=headers,
+                params=params,
+                json=payload,
+            )
+
+            try:
+                response.raise_for_status()
+
+            except httpx.HTTPStatusError as exc:
+                response_text = exc.response.text.strip()
+                raise PaycorServiceError(
+                    f"Paycor {resource_name} request "
+                    "failed with HTTP "
+                    f"{exc.response.status_code}: "
+                    f"{response_text[:1000]}"
+                ) from exc
+
+            try:
+                response_data = response.json()
+
+            except (TypeError, ValueError) as exc:
+                raise PaycorServiceError(
+                    f"Invalid Paycor {resource_name} response"
+                ) from exc
+
+            if not isinstance(response_data, dict):
+                raise PaycorServiceError(
+                    f"Invalid Paycor {resource_name} response"
+                )
+
+            page_records = response_data.get("records")
+
+            if not isinstance(page_records, list):
+                raise PaycorServiceError(
+                    f"Invalid Paycor {resource_name} response"
+                )
+
+            if any(
+                not isinstance(record, dict)
+                for record in page_records
+            ):
+                raise PaycorServiceError(
+                    f"Invalid Paycor {resource_name} record"
+                )
+
+            records.extend(page_records)
+
+            if not self._has_more_results(response_data):
+                return records
+
+            url, params, cursor = self._get_next_page_request(
+                response_data=response_data,
+                initial_url=initial_url,
+                initial_params=None,
             )
 
             if cursor in seen_cursors:

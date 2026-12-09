@@ -37,6 +37,14 @@ FIXED_WORKING_TIME_FIELDS = (
     *WEEKEND_FIXED_WORKING_TIME_FIELDS,
 )
 
+DEPARTMENT_ENTITY_BY_LAST_DIGIT = {
+    "1": "Assurance",
+    "2": "Tax",
+    "3": "Admin",
+    "4": "GCS",
+    "5": "CAS",
+}
+
 
 class EmployeeAddressMappingError(ValueError):
     """Raised when an employee address cannot resolve a country."""
@@ -44,6 +52,58 @@ class EmployeeAddressMappingError(ValueError):
 
 class EmployeeAnnualHoursMappingError(ValueError):
     """Raised when annual hours cannot produce a weekly schedule."""
+
+
+def resolve_department_entity(
+    department_number: Any,
+    *,
+    active_entities_by_code: dict[str, str],
+    entities_by_description: dict[str, str],
+) -> str:
+    """Resolve a Paycor department code to an active Maconomy Entity."""
+
+    code = (
+        str(department_number).strip()
+        if department_number is not None
+        else ""
+    )
+
+    if not code:
+        raise ValueError(
+            "Paycor department code is required for "
+            "Maconomy Entity mapping"
+        )
+
+    if code != "999999":
+        exact_entity = active_entities_by_code.get(
+            code.casefold()
+        )
+
+        if exact_entity is not None:
+            return exact_entity
+
+    if code == "999999" or (
+        len(code) == 2 and code.isdecimal()
+    ):
+        entity_description = "Default"
+    elif len(code) == 6 and code.isdecimal():
+        entity_description = DEPARTMENT_ENTITY_BY_LAST_DIGIT.get(
+            code[-1], "Default"
+        )
+    else:
+        entity_description = "Default"
+
+    entity_code = entities_by_description.get(
+        entity_description.casefold()
+    )
+
+    if entity_code is None:
+        raise ValueError(
+            f"No active Maconomy Entity matches {entity_description!r} "
+            f"for Paycor department code {code!r}"
+        )
+
+    return entity_code
 
 
 def _normalize_optional_string(
@@ -437,6 +497,32 @@ def map_paycor_employee(
             "hire date",
         ).isoformat()
 
+    termination_date_value: str | None = None
+
+    if isinstance(employment_date_data, dict):
+        termination_date_value = (
+            _normalize_optional_string(
+                employment_date_data.get(
+                    "terminationDate"
+                )
+            )
+        )
+
+    if termination_date_value is None:
+        termination_date_value = (
+            _normalize_optional_string(
+                employee_data.get("terminationDate")
+            )
+        )
+
+    termination_date: str | None = None
+
+    if termination_date_value is not None:
+        termination_date = _parse_paycor_date(
+            termination_date_value,
+            "termination date",
+        ).isoformat()
+
     # FLSA is optional and comes from Paycor status data.
     status_data = employee_data.get("statusData")
 
@@ -627,6 +713,10 @@ def map_paycor_employee(
         "suffix": suffix,
         "emailAddress": email_address,
         "hireDate": hire_date,
+        "terminationDate": termination_date,
+        "userType": _normalize_optional_string(
+            employee_data.get("userType")
+        ),
         "flsa": flsa,
         "annualHours": employee_data.get("annualHours"),
         "billRateDescription": _normalize_optional_string(
@@ -820,6 +910,9 @@ def map_paycor_employee_to_maconomy(
         maconomy_data[
             "superioremployee"
         ] = manager_employee_number
+        maconomy_data[
+            "absenceapprover"
+        ] = manager_employee_number
 
     return {
     "data": maconomy_data,
@@ -845,6 +938,7 @@ MACONOMY_EMPLOYEE_UPDATE_FIELDS = (
     "employeetype",
     "remark5",
     "superioremployee",
+    "absenceapprover",
     "name2",
     "name3",
     "name5",
