@@ -260,6 +260,8 @@ def line_value(line_item: dict[str, Any], *keys: str) -> str:
 
 def map_concur_invoice_line_to_allocation_row(
     line_item: dict[str, Any],
+    *,
+    shareholder_name: str | None = None,
 ) -> dict[str, Any]:
     engagement = line_value(line_item, "Custom10", "Engagement")
     task = line_value(line_item, "Custom11", "Task")
@@ -296,19 +298,22 @@ def map_concur_invoice_line_to_allocation_row(
     except ValueError as exc:
         raise ValueError(f"Unparseable Quantity for quantity: {quantity_raw!r}") from exc
 
+    data = {
+        "accountnumber": "",
+        "jobnumber": engagement,
+        "taskname": task,
+        "entrytext": "",
+        "unitpricecurrency": unit_price,
+        "numberof": quantity,
+        "financevatcode": "",
+        "locationname": "",
+        "entityname": department,
+        "specification4name": _SPECIFICATION4_BY_CUSTOM1.get(custom1, "-"),
+    }
+    if shareholder_name:
+        data["localspec10name"] = shareholder_name
     return {
-        "data": {
-            "accountnumber": "",
-            "jobnumber": engagement,
-            "taskname": task,
-            "entrytext": "",
-            "unitpricecurrency": unit_price,
-            "numberof": quantity,
-            "financevatcode": "",
-            "locationname": "",
-            "entityname": department,
-            "specification4name": _SPECIFICATION4_BY_CUSTOM1.get(custom1, "-"),
-        },
+        "data": data,
         "offset": 0,
         "limit": 100,
         "row": "end",
