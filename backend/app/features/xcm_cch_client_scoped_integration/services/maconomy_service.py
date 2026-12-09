@@ -1,7 +1,7 @@
 """Maconomy job discovery for the client-scoped CCH/XCM integration."""
 
 import base64
-from calendar import month_abbr, month_name, monthrange
+from calendar import monthrange
 from datetime import date, datetime, timedelta
 from typing import Any
 from urllib.parse import quote
@@ -44,13 +44,13 @@ JOB_FIELDS = [
     "text18",
     "date3",
     "versionnumber",
-    "purposename"
+    "purposename",
+    "popup2",  # fiscal year end month (popup type jobpopuptype2)
 ]
 JOB_FILTER_LIMIT = 5000
 CUSTOMER_FIELDS = [
     "customernumber",
     "name1",
-    "fiscalyearendmonth",
     "customerremark27",  # first name
     "customerremark28",  # middle name
     "customerremark29",  # last name
@@ -61,18 +61,23 @@ SPECIFICATION2_FIELDS = ["specification2name", "description"]
 SPECIFICATION1_FIELDS = ["specification1name", "description"]
 REFERENCE_FILTER_LIMIT = 5000
 SPECIFICATION_FILTER_LIMIT = 1000
-MONTH_NAME_TO_NUMBER = {
-    name.casefold(): month_number
-    for month_number, name in enumerate(month_name)
-    if name
+# Maconomy jobs popup2 (jobpopuptype2) values -> month number.
+# "nil" is the empty/default popup value and intentionally has no mapping.
+POPUP2_MONTH_TO_NUMBER = {
+    "january": 1,
+    "february": 2,
+    "march": 3,
+    "april": 4,
+    "may": 5,
+    "june": 6,
+    "july": 7,
+    "august": 8,
+    "september": 9,
+    "october": 10,
+    "november": 11,
+    "december": 12,
 }
-MONTH_NAME_TO_NUMBER.update(
-    {
-        name.casefold(): month_number
-        for month_number, name in enumerate(month_abbr)
-        if name
-    }
-)
+POPUP2_EMPTY_VALUES = {"", "nil"}
 
 
 class MaconomyServiceError(Exception):
@@ -260,8 +265,9 @@ class MaconomyService:
 
         enriched_jobs: list[dict[str, Any]] = []
         for job in jobs:
-            fiscal_year_end_month = match(
-                customers, job.get("customernumber"), "fiscalyearendmonth"
+            fiscal_year_end_month = job.get("popup2")
+            fiscal_year_end_month_number = (
+                MaconomyService._resolve_fiscal_year_end_month(fiscal_year_end_month)
             )
             enriched_jobs.append({
                 **job,
@@ -279,7 +285,7 @@ class MaconomyService:
                     customers, job.get("customernumber"), "customerremark30"
                 ),
                 "periodenddate": MaconomyService._calculate_period_end_date(
-                    job.get("theyear"), fiscal_year_end_month
+                    job.get("theyear"), fiscal_year_end_month_number
                 ),
                 "specification1_description": match(
                     specification1, job.get("specification1name"), "description"
@@ -340,6 +346,21 @@ class MaconomyService:
         ):
             reasons.append("Return Type is not set for the engagement.")
 
+        popup2 = job.get("popup2")
+        normalized_popup2 = "" if popup2 is None else str(popup2).strip().lower()
+        if normalized_popup2 in POPUP2_EMPTY_VALUES:
+            reasons.append("Fiscal Year End Month is not set for the engagement.")
+        elif normalized_popup2 not in POPUP2_MONTH_TO_NUMBER:
+            reasons.append(
+                f"Fiscal Year End Month value '{str(popup2).strip()}' "
+                "is not a valid month."
+            )
+        elif job.get("periodenddate") is None:
+            reasons.append(
+                "Period End Date could not be calculated because the "
+                "engagement year is missing or invalid."
+            )
+
         if not reasons:
             return None
         return (
@@ -348,19 +369,21 @@ class MaconomyService:
         )
 
     @staticmethod
-    def _calculate_period_end_date(year: Any, month: Any) -> str | None:
-        if isinstance(year, bool) or isinstance(month, bool):
+    def _resolve_fiscal_year_end_month(popup2: Any) -> int | None:
+        """Map a jobs popup2 value (e.g. "december") to its month number."""
+        if popup2 is None:
+            return None
+        return POPUP2_MONTH_TO_NUMBER.get(str(popup2).strip().lower())
+
+    @staticmethod
+    def _calculate_period_end_date(year: Any, month_number: int | None) -> str | None:
+        if month_number is None or isinstance(year, bool):
             return None
 
         try:
             numeric_year = int(year)
-            normalized_month = str(month).strip().casefold()
-            numeric_month = MONTH_NAME_TO_NUMBER.get(
-                normalized_month,
-                int(normalized_month) if normalized_month.isdigit() else 0,
-            )
-            last_day = monthrange(numeric_year, numeric_month)[1]
-            period_end_date = date(numeric_year, numeric_month, last_day)
+            last_day = monthrange(numeric_year, month_number)[1]
+            period_end_date = date(numeric_year, month_number, last_day)
         except (TypeError, ValueError):
             return None
 
