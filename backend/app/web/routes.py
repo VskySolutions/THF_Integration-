@@ -45,7 +45,15 @@ from app.features.sap_concur_engagements_and_tasks_integration.services.integrat
     RUN_FETCH_FAILURE_MESSAGE,
     RUN_LEVEL_CODE,
 )
-from app.features.sap_concur_integration.models import SAPConcurIntegrationLog
+from app.features.sap_concur_integration.constants import (
+    IntegrationAction as ExpenseReportAction,
+    IntegrationStatus as ExpenseReportStatus,
+    ProcessingStage as ExpenseReportStage,
+)
+from app.features.sap_concur_integration.models import (
+    SAPConcurExpensesheetExpenseReportMapping,
+    SAPConcurIntegrationLog,
+)
 from app.features.sap_concur_invoice_integration.models import (
     SAPConcurInvoiceIntegrationLog,
 )
@@ -1152,16 +1160,24 @@ async def retry_sap_concur_expense_report(
         )
         _set_flash(
             request,
-            _internal_api_error(payload, response.status_code),
+            f"Expense report retry returned HTTP {response.status_code}. "
+            "See execution history if the retry was recorded.",
             "danger",
         )
         return redirect
 
     retry_status = str(payload.get("status") or "FAILED").upper()
-    retry_message = str(
-        payload.get("message")
-        or f"SAP Concur expense report {normalized_report_id} retry completed."
-    )
+    retry_message = {
+        "SUCCESS": "Expense report retry completed.",
+        "SKIPPED": "Expense report retry was skipped. See execution history.",
+        "PARTIALLY_SUCCESS": "Expense report retry completed with failures. See execution history.",
+    }.get(retry_status, "Expense report retry failed. See execution history.")
+    if retry_status == ExpenseReportStatus.SKIPPED:
+        retry_message = _expense_report_known_result(
+            retry_status,
+            str(payload.get("message") or ""),
+            payload.get("resume_stage"),
+        ) or retry_message
     activity_status = {
         "SUCCESS": "SUCCESS",
         "SKIPPED": "SUCCESS",
@@ -1677,8 +1693,6 @@ async def integration_logs(
             },
         )
 
-    print("Integration Logs", "*"*50)
-    print(integration.identifier_unique_name)
     if integration.identifier_unique_name == IntegrationServiceIdentifier.PAYCOR_SYNC_EMPLOYEES.value:
         print("Paycor Logs","*"*50)
         log_result = await session.execute(
@@ -2068,19 +2082,41 @@ async def integration_logs(
         integration.identifier_unique_name
         == IntegrationServiceIdentifier.MACONOMY_SAP_CONCUR_EXPENSE_SYNC.value
     ):
-        log_result = await session.execute(
-            select(SAPConcurIntegrationLog)
-            .options(
-                selectinload(SAPConcurIntegrationLog.expensesheet_expensereport_mapping)
-            )
-            .order_by(SAPConcurIntegrationLog.created_on_utc.desc())
+        log = SAPConcurIntegrationLog
+        recent_requests = (
+            select(log.request_id)
+            .where(log.request_id.is_not(None))
+            .group_by(log.request_id)
+            .order_by(func.max(log.created_on_utc).desc(), log.request_id.desc())
             .limit(1000)
+            .subquery()
         )
-        activity_logs = list(log_result.scalars().all())
-        successful_logs = sum(
-            log.status.value == "SUCCESS" for log in activity_logs
+        rows = await session.scalars(
+            select(log)
+            .join(recent_requests, recent_requests.c.request_id == log.request_id)
+            .options(
+                load_only(
+                    log.request_id,
+                    log.report_id,
+                    log.status,
+                    log.action,
+                    log.processing_stage,
+                    log.created_on_utc,
+                    log.message,
+                    log.details,
+                    log.sap_concur_expensesheet_expensereport_mapping_id,
+                ),
+                selectinload(log.expensesheet_expensereport_mapping).load_only(
+                    SAPConcurExpensesheetExpenseReportMapping.maconomy_expensesheet_no
+                ),
+            )
+            .order_by(log.created_on_utc.desc(), log.request_id.desc(), log.id.desc())
         )
-        total_logs = len(activity_logs)
+        executions = _group_expense_report_executions(rows)
+        total_executions = len(executions)
+        successful_executions = sum(
+            execution.status == ExpenseReportStatus.SUCCESS for execution in executions
+        )
 
         return templates.TemplateResponse(
             request=request,
@@ -2089,30 +2125,26 @@ async def integration_logs(
                 "current_user": current_user,
                 "csrf_token": ensure_csrf_token(request),
                 "integration": integration,
-                "activity_logs": activity_logs,
+                "executions": executions,
                 "metrics": {
-                    "total_activity": total_logs,
+                    "total_executions": total_executions,
                     "success_rate": (
-                        round(successful_logs / total_logs * 100, 1)
-                        if total_logs
+                        round(successful_executions / total_executions * 100, 1)
+                        if total_executions
                         else 0
                     ),
-                    "created": sum(
-                        log.action.value == "CREATE"
-                        for log in activity_logs
-                    ),
+                    "successful": successful_executions,
                     "failed": sum(
-                        log.status.value == "FAILED"
-                        for log in activity_logs
+                        execution.status == ExpenseReportStatus.FAILED
+                        for execution in executions
                     ),
-                    "latest_activity": (
-                        activity_logs[0] if activity_logs else None
-                    ),
+                    "latest_execution": executions[0] if executions else None,
                 },
                 "flash_message": flash_message,
                 "flash_category": flash_category,
             },
         )
+
 
     if integration.identifier_unique_name == (
         IntegrationServiceIdentifier.MACONOMY_SAP_CONCUR_ENGAGEMENTS_AND_TASKS_SYNC
@@ -2570,6 +2602,168 @@ def _group_invoice_executions(
 
     return list(executions.values())
 
+
+
+@dataclass(frozen=True)
+class _ExpenseReportOutcome:
+    report_id: str
+    sheet_number: str | None
+    recorded_at: datetime
+    status: ExpenseReportStatus
+    result: str
+
+
+@dataclass
+class _ExpenseReportExecution:
+    recorded_at: datetime
+    is_retry: bool
+    reports: list[_ExpenseReportOutcome] = field(default_factory=list)
+    batch_status: ExpenseReportStatus | None = None
+    batch_result: str | None = None
+
+    @property
+    def status(self) -> ExpenseReportStatus:
+        if self.batch_status == ExpenseReportStatus.FAILED:
+            return self.batch_status
+        statuses = {report.status for report in self.reports}
+        if ExpenseReportStatus.PARTIALLY_SUCCESS in statuses or (
+            ExpenseReportStatus.SUCCESS in statuses
+            and ExpenseReportStatus.FAILED in statuses
+        ):
+            return ExpenseReportStatus.PARTIALLY_SUCCESS
+        if ExpenseReportStatus.FAILED in statuses:
+            return ExpenseReportStatus.FAILED
+        if ExpenseReportStatus.SUCCESS in statuses:
+            return ExpenseReportStatus.SUCCESS
+        return ExpenseReportStatus.SKIPPED
+
+    @property
+    def result(self) -> str:
+        if self.batch_result is not None:
+            return self.batch_result
+        if self.is_retry and self.reports:
+            return self.reports[0].result
+        count = len(self.reports)
+        label = "report" if count == 1 else "reports"
+        return f"{count} expense {label} recorded."
+
+
+_EXPENSE_FAILURE_RESULTS = {
+    ExpenseReportStage.REPORT_FETCH: "Expense report retrieval failed.",
+    ExpenseReportStage.EXPENSE_SHEET_CREATION: "Expense sheet creation failed.",
+    ExpenseReportStage.EXPENSE_LINE_CREATION: "Expense line processing failed.",
+    ExpenseReportStage.SUBMISSION: "Expense sheet submission failed.",
+    ExpenseReportStage.APPROVAL: "Expense sheet approval failed.",
+}
+_EXPENSE_ALREADY_EXISTS_RESULT = (
+    "Skipped because the expense report already exists in Maconomy."
+)
+_EXPENSE_MESSAGE_PREFIXES = (
+    ("Failed to fetch Maconomy employees:", "Maconomy employee lookup failed."),
+    ("Failed to fetch Maconomy expense sheets:", "Maconomy expense sheet lookup failed."),
+    (
+        "SAP Concur report in sync window is missing a report ID",
+        "A Concur report was missing its report ID.",
+    ),
+    (
+        "No matching Maconomy employee found",
+        "No matching employee was found in Maconomy.",
+    ),
+    (
+        "No SAP Concur expense report found",
+        "The report was not found among eligible SAP Concur reports.",
+    ),
+    ("SAP Concur report not found", "The report was not found in SAP Concur."),
+    (
+        "Expense sheet already exists in Maconomy",
+        _EXPENSE_ALREADY_EXISTS_RESULT,
+    ),
+)
+
+
+def _expense_report_known_result(
+    status: str, message: str, processing_stage: str | None
+) -> str | None:
+    if (
+        status == ExpenseReportStatus.SKIPPED
+        and processing_stage == ExpenseReportStage.COMPLETED
+    ):
+        return _EXPENSE_ALREADY_EXISTS_RESULT
+    for prefix, result in _EXPENSE_MESSAGE_PREFIXES:
+        if message.startswith(prefix):
+            return result
+    return None
+
+
+def _expense_report_result(log: SAPConcurIntegrationLog, *, is_batch: bool) -> str:
+    if log.status == ExpenseReportStatus.SUCCESS:
+        return "Expense report synchronized."
+    if is_batch and log.status == ExpenseReportStatus.SKIPPED:
+        return "No expense reports found in the sync window."
+
+    known_result = _expense_report_known_result(
+        log.status, log.message or "", log.processing_stage
+    )
+    if known_result is not None:
+        return known_result
+    if log.status == ExpenseReportStatus.SKIPPED:
+        return "Expense report skipped."
+    return _EXPENSE_FAILURE_RESULTS.get(
+        log.processing_stage, "Expense report processing failed."
+    )
+
+
+def _expense_sheet_number(log: SAPConcurIntegrationLog) -> str | None:
+    mapping = log.expensesheet_expensereport_mapping
+    if mapping is not None and mapping.maconomy_expensesheet_no:
+        return mapping.maconomy_expensesheet_no
+
+    details = log.details
+    sheet = details.get("expense_sheet") if isinstance(details, dict) else None
+    number = sheet.get("expensesheetnumber") if isinstance(sheet, dict) else None
+    return number if isinstance(number, str) and number else None
+
+
+def _group_expense_report_executions(
+    logs: Iterable[SAPConcurIntegrationLog],
+) -> list[_ExpenseReportExecution]:
+    executions: dict[uuid.UUID, _ExpenseReportExecution] = {}
+    for log in logs:
+        if log.request_id is None:
+            continue
+        recorded_at = log.created_on_utc.astimezone(UTC)
+        execution = executions.get(log.request_id)
+        if execution is None:
+            execution = _ExpenseReportExecution(
+                recorded_at=recorded_at,
+                is_retry=log.action in (
+                    ExpenseReportAction.RETRY_CREATE,
+                    ExpenseReportAction.RETRY,
+                ),
+            )
+            executions[log.request_id] = execution
+
+        is_batch = (
+            log.action == ExpenseReportAction.CREATE
+            and log.report_id == "N/A"
+            and log.processing_stage == ExpenseReportStage.REPORT_FETCH
+        )
+        result = _expense_report_result(log, is_batch=is_batch)
+        if is_batch:
+            if execution.batch_status is None or log.status == ExpenseReportStatus.FAILED:
+                execution.batch_status = log.status
+                execution.batch_result = result
+        else:
+            execution.reports.append(
+                _ExpenseReportOutcome(
+                    report_id=log.report_id,
+                    sheet_number=_expense_sheet_number(log),
+                    recorded_at=recorded_at,
+                    status=log.status,
+                    result=result,
+                )
+            )
+    return list(executions.values())
 
 
 def _engagement_task_status(statuses: set[EngagementTaskIntegrationStatus]) -> str:

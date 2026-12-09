@@ -1,6 +1,7 @@
+import uuid
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.features.sap_concur_integration.constants import (
     IntegrationAction,
@@ -44,6 +45,15 @@ router = APIRouter(
 DatabaseSession = Annotated[AsyncSession, Depends(get_db)]
 
 
+def _new_expense_execution_id(request: Request) -> uuid.UUID:
+    request_id = uuid.uuid4()
+    request.state.request_id = request_id
+    return request_id
+
+
+ExpenseExecutionId = Annotated[uuid.UUID | None, Depends(_new_expense_execution_id)]
+
+
 @router.post(
     "/sync-sap-concur-expense-reports-with-maconomy",
     response_model=list[dict[str, Any]],
@@ -57,8 +67,15 @@ DatabaseSession = Annotated[AsyncSession, Depends(get_db)]
 )
 async def sync_todays_created_sap_concur_expense_reports_with_maconomy(
     session: DatabaseSession,
+    request_id: ExpenseExecutionId = None,
 ) -> list[dict[str, Any]]:
+    async with integration_log_service.capture_execution_warnings(
+        session, request_id=request_id
+    ):
+        return await _sync_expense_reports(session)
 
+
+async def _sync_expense_reports(session: AsyncSession) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     try:
         new_expense_reports = (
@@ -85,20 +102,14 @@ async def sync_todays_created_sap_concur_expense_reports_with_maconomy(
 
     except Exception as exc:
         detail = f"Failed to fetch new expense reports from SAP Concur: {str(exc)}"
-        try:
-            await _save_integration_log(
-                session,
-                report_id="N/A",
-                action=IntegrationAction.CREATE,
-                integration_status=IntegrationStatus.FAILED,
-                message=detail,
-                processing_stage=ProcessingStage.REPORT_FETCH,
-            )
-        except Exception as log_exc:
-            print(
-                f"Failed to write integration log for Concur report fetch "
-                f"failure (non-fatal): {log_exc}"
-            )
+        await _save_integration_log(
+            session,
+            report_id="N/A",
+            action=IntegrationAction.CREATE,
+            integration_status=IntegrationStatus.FAILED,
+            message=detail,
+            processing_stage=ProcessingStage.REPORT_FETCH,
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=detail,
@@ -115,20 +126,14 @@ async def sync_todays_created_sap_concur_expense_reports_with_maconomy(
         employees = await MaconomyService().get_employees_by_emails_from_maconomy(owner_emails)
     except Exception as exc:
         detail = f"Failed to fetch Maconomy employees: {str(exc)}"
-        try:
-            await _save_integration_log(
-                session,
-                report_id="N/A",
-                action=IntegrationAction.CREATE,
-                integration_status=IntegrationStatus.FAILED,
-                message=detail,
-                processing_stage=ProcessingStage.REPORT_FETCH,
-            )
-        except Exception as log_exc:
-            print(
-                f"Failed to write integration log for Maconomy employee fetch "
-                f"failure (non-fatal): {log_exc}"
-            )
+        await _save_integration_log(
+            session,
+            report_id="N/A",
+            action=IntegrationAction.CREATE,
+            integration_status=IntegrationStatus.FAILED,
+            message=detail,
+            processing_stage=ProcessingStage.REPORT_FETCH,
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=detail,
@@ -149,20 +154,14 @@ async def sync_todays_created_sap_concur_expense_reports_with_maconomy(
         )
     except Exception as exc:
         detail = f"Failed to fetch Maconomy expense sheets: {str(exc)}"
-        try:
-            await _save_integration_log(
-                session,
-                report_id="N/A",
-                action=IntegrationAction.CREATE,
-                integration_status=IntegrationStatus.FAILED,
-                message=detail,
-                processing_stage=ProcessingStage.REPORT_FETCH,
-            )
-        except Exception as log_exc:
-            print(
-                f"Failed to write integration log for Maconomy expense sheet "
-                f"fetch failure (non-fatal): {log_exc}"
-            )
+        await _save_integration_log(
+            session,
+            report_id="N/A",
+            action=IntegrationAction.CREATE,
+            integration_status=IntegrationStatus.FAILED,
+            message=detail,
+            processing_stage=ProcessingStage.REPORT_FETCH,
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=detail,
@@ -176,10 +175,11 @@ async def sync_todays_created_sap_concur_expense_reports_with_maconomy(
     }
     unexpected_synced_ids = sorted(synced_report_ids - set(concur_report_ids))
     if unexpected_synced_ids:
-        print(
-            "WARNING: Maconomy returned report IDs that were NOT requested -",
-            "restriction may not be filtering:",
-            unexpected_synced_ids,
+        integration_log_service.record_warning(
+            "MACONOMY_UNEXPECTED_REPORT_IDS",
+            ProcessingStage.REPORT_FETCH,
+            f"Maconomy returned {len(unexpected_synced_ids)} expense reports that were not requested.",
+            execution_wide=True,
         )
 
     for report in new_expense_reports:
@@ -189,21 +189,15 @@ async def sync_todays_created_sap_concur_expense_reports_with_maconomy(
             missing_id_message = (
                 "SAP Concur report in sync window is missing a report ID"
             )
-            try:
-                await _save_integration_log(
-                    session,
-                    report_id="N/A",
-                    action=IntegrationAction.CREATE,
-                    integration_status=IntegrationStatus.FAILED,
-                    message=missing_id_message,
-                    employeeemail=expense_report_login_id,
-                    processing_stage=ProcessingStage.REPORT_FETCH,
-                )
-            except Exception as log_exc:
-                print(
-                    f"Failed to write integration log for missing report ID "
-                    f"(non-fatal): {log_exc}"
-                )
+            await _save_integration_log(
+                session,
+                report_id="N/A",
+                action=IntegrationAction.CREATE,
+                integration_status=IntegrationStatus.FAILED,
+                message=missing_id_message,
+                employeeemail=expense_report_login_id,
+                processing_stage=ProcessingStage.REPORT_FETCH,
+            )
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="SAP Concur ReportID is required",
@@ -330,21 +324,22 @@ async def create_maconomy_expense_sheet(
     - Defensive outer catch writes a single FAILED row only if an unexpected
       error escapes without any prior log.
     """
-    try:
-        return await _run_create_maconomy_expense_sheet(
-            report_id=report_id,
-            login_id=login_id,
-            session=session,
-            action_from=action_from,
-            employee_email=employee_email,
-            employee_number=employee_number,
-        )
-    except HTTPException:
-        # Inner failure paths already wrote their single log row before raising.
-        raise
-    except Exception as exc:
-        # Gap protection: unexpected error that bypassed all inner log paths.
+    with integration_log_service.capture_report_warnings():
         try:
+            return await _run_create_maconomy_expense_sheet(
+                report_id=report_id,
+                login_id=login_id,
+                session=session,
+                action_from=action_from,
+                employee_email=employee_email,
+                employee_number=employee_number,
+            )
+        except HTTPException:
+            # Inner failure paths already wrote their single log row before raising.
+            raise
+        except Exception as exc:
+            # Gap protection: unexpected error that bypassed all inner log paths.
+            await integration_log_service.rollback_failed_write(session)
             await _save_integration_log(
                 session,
                 report_id=report_id,
@@ -358,11 +353,7 @@ async def create_maconomy_expense_sheet(
                     downstream_error="Unexpected error",
                 ),
             )
-        except Exception as log_exc:
-            print(
-                f"Failed to write integration log for report {report_id}: {log_exc}"
-            )
-        raise
+            raise
 
 
 async def _run_create_maconomy_expense_sheet(
@@ -411,7 +402,7 @@ async def _run_create_maconomy_expense_sheet(
 
     # Maconomy Service initiates
     maconomy_service = MaconomyService()
-    mapping = None
+    mapping_id = None
     is_new_expensesheet = True
     expensesheet_was_reconciled = False
     # Defensive defaults: the submission block below must never raise
@@ -464,6 +455,7 @@ async def _run_create_maconomy_expense_sheet(
             maconomy_expensesheet_no=maconomy_expense_sheet_result["expense_sheet_number"],
             maconomy_employee_number=employee_number,
         )
+        mapping_id = mapping.id
 
 
     # else:
@@ -539,15 +531,17 @@ async def _run_create_maconomy_expense_sheet(
             try:
                 await expensesheet_expensereport_mapping_service.update_mapping_metadata(
                     session,
-                    mapping_id=mapping.id,
+                    mapping_id=mapping_id,
                     expense_line_metadata=expense_line_metadata,
                 )
-            except Exception as meta_exc:
+            except Exception:
                 # Non-fatal: metadata failure must not fail a processed report
                 # or create/duplicate a log row.
-                print(
-                    f"Failed to update expense line metadata for report "
-                    f"{report_id} (non-fatal): {meta_exc}"
+                await integration_log_service.rollback_failed_write(session)
+                integration_log_service.record_warning(
+                    "LINE_MAPPING_UPDATE_FAILED",
+                    ProcessingStage.EXPENSE_LINE_CREATION,
+                    "Could not save expense line mapping metadata.",
                 )
 
     # --- Line outcome totals (used by submit/approval gates and the final
@@ -595,18 +589,20 @@ async def _run_create_maconomy_expense_sheet(
     }.get(str(submission.get("status", "")), IntegrationStatus.FAILED)
 
     # --- Persist submission status on the mapping row (FR-2) ---
-    if mapping is not None:
+    if mapping_id is not None:
         try:
             await expensesheet_expensereport_mapping_service.update_mapping_submission_status(
                 session,
-                mapping_id=mapping.id,
+                mapping_id=mapping_id,
                 status=submit_log_status,
             )
-        except Exception as status_exc:
+        except Exception:
             # Non-fatal: status persistence must not mask the workflow outcome.
-            print(
-                f"Failed to update mapping submission status for report "
-                f"{report_id} (non-fatal): {status_exc}"
+            await integration_log_service.rollback_failed_write(session)
+            integration_log_service.record_warning(
+                "SUBMISSION_MAPPING_UPDATE_FAILED",
+                ProcessingStage.SUBMISSION,
+                "Could not save the submission outcome to the mapping.",
             )
 
     # --- Approve expense sheet (Req[#6] FR-10 / FR-11) ---
@@ -656,18 +652,20 @@ async def _run_create_maconomy_expense_sheet(
     }.get(str(approval.get("status", "")), IntegrationStatus.FAILED)
 
     # --- Persist approval status on the mapping row (FR-3) ---
-    if mapping is not None:
+    if mapping_id is not None:
         try:
             await expensesheet_expensereport_mapping_service.update_mapping_approval_status(
                 session,
-                mapping_id=mapping.id,
+                mapping_id=mapping_id,
                 status=approve_log_status,
             )
-        except Exception as status_exc:
+        except Exception:
             # Non-fatal: status persistence must not mask the workflow outcome.
-            print(
-                f"Failed to update mapping approval status for report "
-                f"{report_id} (non-fatal): {status_exc}"
+            await integration_log_service.rollback_failed_write(session)
+            integration_log_service.record_warning(
+                "APPROVAL_MAPPING_UPDATE_FAILED",
+                ProcessingStage.APPROVAL,
+                "Could not save the approval outcome to the mapping.",
             )
 
     # --- Final status: the ONE consolidated report-level log, written AFTER
@@ -749,7 +747,7 @@ async def _run_create_maconomy_expense_sheet(
     try:
         await integration_log_service.create_log(
             session,
-            mapping_id=mapping.id,
+            mapping_id=mapping_id,
             report_id=report_id,
             status=final_status,
             action=IntegrationAction.CREATE,
@@ -758,11 +756,9 @@ async def _run_create_maconomy_expense_sheet(
             processing_stage=final_stage,
             details=log_details,
         )
-    except Exception as log_exc:
+    except Exception:
         # Safe logging: a logging failure must not mask the processing outcome.
-        print(
-            f"Failed to write integration log for report {report_id}: {log_exc}"
-        )
+        await integration_log_service.rollback_failed_write(session)
 
     maconomy_expense_sheet_result["submitted"] = bool(submission.get("submitted"))
     maconomy_expense_sheet_result["approved"] = bool(approval.get("approved"))
@@ -799,22 +795,24 @@ async def _save_integration_log(
     processing_stage: ProcessingStage | None = None,
     details: dict[str, Any] | None = None,
 ) -> None:
-    
-    mapping = await expensesheet_expensereport_mapping_service.get_mapping_by_report_id(
-        session, report_id
-    )
-    mapping_id = mapping.id if mapping else None
-    await integration_log_service.create_log(
-        session,
-        mapping_id=mapping_id,
-        report_id=report_id,
-        status=integration_status,
-        action=action,
-        message=message,
-        employeeemail=employeeemail,
-        processing_stage=processing_stage,
-        details=details,
-    )
+    try:
+        mapping = await expensesheet_expensereport_mapping_service.get_mapping_by_report_id(
+            session, report_id
+        )
+        mapping_id = mapping.id if mapping else None
+        await integration_log_service.create_log(
+            session,
+            mapping_id=mapping_id,
+            report_id=report_id,
+            status=integration_status,
+            action=action,
+            message=message,
+            employeeemail=employeeemail,
+            processing_stage=processing_stage,
+            details=details,
+        )
+    except Exception:
+        await integration_log_service.rollback_failed_write(session)
 
 
 async def _raise_expense_sheet_creation_error(
@@ -842,7 +840,7 @@ async def _raise_expense_sheet_creation_error(
     # )
     raise HTTPException(
         status_code=status.HTTP_502_BAD_GATEWAY,
-        detail="Unable to create or reconcile entity in CaseWare Cloud",
+        detail="Unable to create or reconcile expense sheet in Maconomy",
     ) from exc
 
 
@@ -861,6 +859,7 @@ async def _raise_expense_sheet_creation_error(
 async def retry_expense_report_sync(
     session: DatabaseSession,
     request: RetryExpenseReportRequest,
+    request_id: ExpenseExecutionId = None,
 ) -> dict[str, Any]:
     """Retry-resume a single SAP Concur report into Maconomy (Req[#16])."""
     report_id = request.report_id.strip()
@@ -870,5 +869,5 @@ async def retry_expense_report_sync(
             detail="report_id is required",
         )
     return await retry_expense_report_service.retry_expense_report_sync(
-        session, report_id=report_id
+        session, report_id=report_id, request_id=request_id
     )

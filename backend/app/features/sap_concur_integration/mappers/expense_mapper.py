@@ -1,5 +1,4 @@
 from typing import Any
-from decimal import Decimal
 
 # Department code mapping: SAP Concur department name -> Maconomy code
 DEPARTMENT_CODE_MAPPING = {
@@ -62,7 +61,6 @@ def map_concur_expense_to_maconomy_expense(
     task_code: str | None = None,
 ) -> dict[str, Any]:
     expense_id = expense_data.get("expenseId")
-    expense_type = expense_data.get("expenseType", {}).get("name")
     transaction_date = expense_data.get("transactionDate")
     amount = expense_data.get("approvedAmount", {}).get("value")
     currency = expense_data.get("approvedAmount", {}).get("currencyCode")
@@ -73,10 +71,6 @@ def map_concur_expense_to_maconomy_expense(
     # Extract custom data values with fallback to existing logic
     custom_location = custom_data_values.get("location", "") if custom_data_values else ""
     custom_department = custom_data_values.get("department", "") if custom_data_values else ""
-    custom_travel_reason = custom_data_values.get("travel_reason", "") if custom_data_values else ""
-    custom_job_number = custom_data_values.get("job_number", "") if custom_data_values else ""
-    custom_task_code = custom_data_values.get("task_code", "") if custom_data_values else ""
-    custom_engagement = custom_data_values.get("Engagement_number", "") if custom_data_values else ""
 
     if not expense_id:
         raise ValueError("SAP Concur expense_id are required")

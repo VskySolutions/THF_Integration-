@@ -9,6 +9,7 @@ submit/approve. Exactly ONE consolidated `action=RETRY_CREATE` integration-log r
 is written per attempt (FR-18/FR-19/FR-20).
 """
 
+import uuid
 from typing import Any
 
 from fastapi import HTTPException, status
@@ -74,11 +75,8 @@ async def _safe_retry_log(
     """Non-fatal wrapper: a logging failure must never mask the outcome (FR-20)."""
     try:
         await _save_retry_log(session, **log_kwargs)
-    except Exception as log_exc:
-        print(
-            f"Failed to write integration log for report "
-            f"{log_kwargs.get('report_id')}: {log_exc}"
-        )
+    except Exception:
+        await integration_log_service.rollback_failed_write(session)
 
 
 def _classify_sheet_state(
@@ -105,28 +103,33 @@ def _classify_sheet_state(
 
 
 async def retry_expense_report_sync(
-    session: AsyncSession, *, report_id: str
+    session: AsyncSession, *, report_id: str, request_id: uuid.UUID | None = None
 ) -> dict[str, Any]:
     """Retry-resume one SAP Concur report into Maconomy (Req[#16])."""
-    try:
-        return await _run_retry_expense_report_sync(session, report_id=report_id)
-    except HTTPException:
-        # Inner paths already wrote their single log row before raising.
-        raise
-    except Exception as exc:
-        # Gap protection: unexpected error that bypassed all inner log paths.
-        await _safe_retry_log(
-            session,
-            report_id=report_id,
-            integration_status=IntegrationStatus.FAILED,
-            message=f"Retry processing failed: {exc}",
-            processing_stage=ProcessingStage.EXPENSE_SHEET_CREATION,
-            details=build_sheet_not_created_details(
-                f"Retry processing failed: {exc}",
-                downstream_error="Unexpected error",
-            ),
-        )
-        raise
+    async with integration_log_service.capture_execution_warnings(
+        session, request_id=request_id
+    ):
+        with integration_log_service.capture_report_warnings():
+            try:
+                return await _run_retry_expense_report_sync(session, report_id=report_id)
+            except HTTPException:
+                # Inner paths already wrote their single log row before raising.
+                raise
+            except Exception as exc:
+                # Gap protection: unexpected error that bypassed all inner log paths.
+                await integration_log_service.rollback_failed_write(session)
+                await _safe_retry_log(
+                    session,
+                    report_id=report_id,
+                    integration_status=IntegrationStatus.FAILED,
+                    message=f"Retry processing failed: {exc}",
+                    processing_stage=ProcessingStage.EXPENSE_SHEET_CREATION,
+                    details=build_sheet_not_created_details(
+                        f"Retry processing failed: {exc}",
+                        downstream_error="Unexpected error",
+                    ),
+                )
+                raise
 
 
 async def _run_retry_expense_report_sync(
@@ -541,6 +544,8 @@ async def _run_retry_expense_report_sync(
             maconomy_employee_number=employee_number,
         )
 
+    mapping_id = mapping.id if mapping is not None else None
+
     # ============ Stage 4 — line reconcile (FR-11..FR-15) ============
     # Skipped entirely on the approval-only resume path (FR-7.2).
     if resume_point != ProcessingStage.APPROVAL:
@@ -626,7 +631,7 @@ async def _run_retry_expense_report_sync(
                     missing_lines_created = int(line_results.get("success_count", 0))
 
             # Metadata merge (never clobber lines recorded by earlier attempts).
-            if abort_reason is None and mapping is not None:
+            if abort_reason is None and mapping_id is not None:
                 new_meta = {
                     str(entry.get("expense_id")): str(entry.get("line_number"))
                     for entry in line_results.get("succeeded", [])
@@ -640,13 +645,15 @@ async def _run_retry_expense_report_sync(
                         }
                         await expensesheet_expensereport_mapping_service.update_mapping_metadata(
                             session,
-                            mapping_id=mapping.id,
+                            mapping_id=mapping_id,
                             expense_line_metadata=merged_meta,
                         )
-                    except Exception as meta_exc:
-                        print(
-                            f"Failed to update expense line metadata for report "
-                            f"{report_id_norm} (non-fatal): {meta_exc}"
+                    except Exception:
+                        await integration_log_service.rollback_failed_write(session)
+                        integration_log_service.record_warning(
+                            "LINE_MAPPING_UPDATE_FAILED",
+                            ProcessingStage.EXPENSE_LINE_CREATION,
+                            "Could not save expense line mapping metadata.",
                         )
 
         total = int(line_results.get("total", 0))
@@ -743,28 +750,32 @@ async def _run_retry_expense_report_sync(
     }.get(str(approval.get("status", "")), IntegrationStatus.FAILED)
 
     # ============ Stage 7 — persist mapping stage columns (FR-18) ============
-    if mapping is not None:
+    if mapping_id is not None:
         try:
             await expensesheet_expensereport_mapping_service.update_mapping_submission_status(
                 session,
-                mapping_id=mapping.id,
+                mapping_id=mapping_id,
                 status=submit_log_status,
             )
-        except Exception as status_exc:
-            print(
-                f"Failed to update mapping submission status for report "
-                f"{report_id_norm} (non-fatal): {status_exc}"
+        except Exception:
+            await integration_log_service.rollback_failed_write(session)
+            integration_log_service.record_warning(
+                "SUBMISSION_MAPPING_UPDATE_FAILED",
+                ProcessingStage.SUBMISSION,
+                "Could not save the submission outcome to the mapping.",
             )
         try:
             await expensesheet_expensereport_mapping_service.update_mapping_approval_status(
                 session,
-                mapping_id=mapping.id,
+                mapping_id=mapping_id,
                 status=approve_log_status,
             )
-        except Exception as status_exc:
-            print(
-                f"Failed to update mapping approval status for report "
-                f"{report_id_norm} (non-fatal): {status_exc}"
+        except Exception:
+            await integration_log_service.rollback_failed_write(session)
+            integration_log_service.record_warning(
+                "APPROVAL_MAPPING_UPDATE_FAILED",
+                ProcessingStage.APPROVAL,
+                "Could not save the approval outcome to the mapping.",
             )
 
     # ============ Stage 8 — final status + ONE consolidated log (FR-19/FR-27) ============

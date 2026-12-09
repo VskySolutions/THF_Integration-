@@ -1,9 +1,7 @@
 import base64
 import uuid
-from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import quote
-from wsgiref import headers
 
 import httpx
 
@@ -16,6 +14,8 @@ from app.features.sap_concur_integration.mappers import (
     normalize,
     resolve_task_code,
 )
+from app.features.sap_concur_integration.constants import ProcessingStage
+from app.features.sap_concur_integration.services.integration_log_service import record_warning
 from app.features.sap_concur_integration.services.sap_concur_service import SAPConcurService
 
 AUTH_CONTENT_TYPE = (
@@ -79,8 +79,12 @@ class MaconomyService:
                     context_type="",
                     item_id=str(entry.get("value") or ""),
                 )
-            except Exception as exc:
-                print(f"Report custom10 list item resolution failed: {exc}")
+            except Exception:
+                record_warning(
+                    "CONCUR_ENGAGEMENT_LOOKUP_FAILED",
+                    ProcessingStage.EXPENSE_SHEET_CREATION,
+                    "Could not resolve the Concur engagement. The sheet will omit the engagement.",
+                )
                 return ""
             return str((list_item or {}).get("code") or "").strip()
         return ""
@@ -139,20 +143,22 @@ class MaconomyService:
                                 client, reconnect_token, [raw_jobnumber]
                             )
                             job_tasklist_map = build_job_tasklist_map(job_records)
-                        except Exception as exc:
-                            print(
-                                f"Report jobs/filter resolution failed: {exc} "
-                                "-> creating sheet without jobnumber"
+                        except Exception:
+                            record_warning(
+                                "MACONOMY_ENGAGEMENT_LOOKUP_FAILED",
+                                ProcessingStage.EXPENSE_SHEET_CREATION,
+                                "Could not look up the Maconomy engagement. The sheet will omit the engagement.",
                             )
-                            job_tasklist_map = {}
-                        if job_tasklist_map.get(normalize(raw_jobnumber)):
-                            # verbatim — no '.' splitting (FR-2/FR-8)
-                            jobnumber = str(raw_jobnumber).strip()
                         else:
-                            print(
-                                "Report engagement not found in Maconomy "
-                                "-> creating sheet without jobnumber"
-                            )
+                            if job_tasklist_map.get(normalize(raw_jobnumber)):
+                                # verbatim — no '.' splitting (FR-2/FR-8)
+                                jobnumber = str(raw_jobnumber).strip()
+                            else:
+                                record_warning(
+                                    "MACONOMY_ENGAGEMENT_NOT_FOUND",
+                                    ProcessingStage.EXPENSE_SHEET_CREATION,
+                                    "The Maconomy engagement was not found. The sheet will omit the engagement.",
+                                )
 
                     expensesheet_data = _map_sheet(jobnumber)
 
@@ -829,10 +835,6 @@ class MaconomyService:
 
             except Exception as exc:
                 # Same per-line capture behavior as before; never abort batch.
-                print(
-                    f"Expense line pre-resolution failed "
-                    f"(expense_id={expense_id}): {exc}"
-                )
                 failed.append(
                     {
                         "expense_id": str(expense_id)
@@ -893,7 +895,6 @@ class MaconomyService:
                         # FR-19: expense sheet already created — never raise.
                         # Raising would roll back the DB mapping row and orphan
                         # the created sheet; instead fail every line here.
-                        print(f"Maconomy Jobs/Tasks retrieval failed: {exc}")
                         failure_message = (
                             f"Maconomy Jobs/Tasks retrieval failed: {exc}"
                         )
@@ -1036,10 +1037,6 @@ class MaconomyService:
                     except Exception as exc:
                         # Line-scoped failure: capture original exception and
                         # CONTINUE with the next line. Never re-raise here.
-                        print(
-                            f"Expense line failed "
-                            f"(expense_id={expense_id}): {exc}"
-                        )
                         failed.append(
                             {
                                 "expense_id": str(expense_id)
@@ -1143,11 +1140,11 @@ class MaconomyService:
         if expensesheets and not extracted_ids:
             # Should never happen under confirmed behavior (a returned record always
             # carries expensesheettext5) — retained as an anomaly tripwire.
-            print(
-                "WARNING: Maconomy returned",
-                len(expensesheets),
-                "record(s) but none carried expensesheettext5 -",
-                "every report will proceed to creation. Investigate the raw response.",
+            record_warning(
+                "MACONOMY_REPORT_IDS_MISSING",
+                ProcessingStage.REPORT_FETCH,
+                f"Maconomy returned {len(expensesheets)} expense sheets with no Concur report IDs.",
+                execution_wide=True,
             )
         return filtered_expensesheets
 

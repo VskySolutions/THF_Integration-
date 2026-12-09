@@ -7,6 +7,7 @@ import time
 import httpx
 
 from app.core.config import Settings, get_settings
+from app.features.sap_concur_integration.services.integration_log_service import record_warning
 
 T = TypeVar("T")
 
@@ -346,16 +347,21 @@ class SAPConcurService:
             httpx.codes.UNAUTHORIZED,
             httpx.codes.FORBIDDEN,
         ):
-            print(
-                f"Concur token rejected ({response.status_code}); "
-                "refreshing token and retrying once"
-            )
+            rejected_status = response.status_code
             self._invalidate_access_token(failed_token=token)
             token = await self._get_valid_access_token(client)
             request_headers["Authorization"] = f"Bearer {token}"
             response = await client.request(
                 method, url, headers=request_headers, **kwargs
             )
+
+            if response.is_success:
+                record_warning(
+                    "CONCUR_AUTH_RETRY_RECOVERED",
+                    "CONCUR_AUTH",
+                    f"Concur rejected the token with HTTP {rejected_status}. The retry succeeded.",
+                    execution_wide=True,
+                )
 
         return response
 
