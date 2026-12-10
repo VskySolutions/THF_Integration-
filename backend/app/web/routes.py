@@ -8,6 +8,7 @@ from urllib.parse import quote
 import httpx
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse
+from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only, selectinload
@@ -65,6 +66,10 @@ from app.features.sap_concur_invoice_integration_v2.constants import (
 )
 from app.features.sap_concur_invoice_integration_v2.models import (
     SAPConcurInvoiceIntegrationLogV2,
+)
+from app.features.sap_concur_invoice_integration_v2.schemas.sap_concur_invoices import (
+    RetryInvoiceSyncCounts,
+    RetryInvoiceSyncRequest,
 )
 from app.features.sap_concur_vendor_integration.models.integration_log import (
     SAPConcurVendorIntegrationLog,
@@ -972,7 +977,8 @@ async def retry_sap_concur_invoice_v2(
     request: Request,
     current_user: AuthenticatedUser,
     csrf_token: Annotated[str, Form(min_length=1)],
-    invoice_id: Annotated[str, Form()],
+    start_date: Annotated[str, Form()],
+    end_date: Annotated[str, Form()],
     session: Annotated[AsyncSession, Depends(get_db)],
 ) -> RedirectResponse:
     if not valid_csrf_token(request, csrf_token):
@@ -1001,13 +1007,19 @@ async def retry_sap_concur_invoice_v2(
         status_code=status.HTTP_303_SEE_OTHER,
     )
     if not integration.is_active:
-        _set_flash(request, "Enable Invoice v2 before retrying an invoice.", "warning")
+        _set_flash(request, "Enable Invoice v2 before retrying invoices.", "warning")
         return redirect
 
-    invoice_id = invoice_id.strip()
-    if not invoice_id:
-        _set_flash(request, "Enter a SAP Concur invoice ID.", "danger")
+    try:
+        retry_request = RetryInvoiceSyncRequest(start_date=start_date, end_date=end_date)
+    except ValidationError:
+        _set_flash(
+            request,
+            "Enter valid dates with From date on or before To date.",
+            "danger",
+        )
         return redirect
+    date_filters = retry_request.model_dump(mode="json")
 
     settings = get_settings()
     sync_path = (
@@ -1031,7 +1043,7 @@ async def retry_sap_concur_invoice_v2(
             },
             timeout=httpx.Timeout(settings.scheduler_request_timeout_seconds),
         ) as client:
-            response = await client.post(sync_path, json={"invoice_id": invoice_id})
+            response = await client.post(sync_path, json=date_filters)
     except httpx.RequestError:
         message = "The retry API did not respond. Refresh invoice activity before retrying again."
     else:
@@ -1040,12 +1052,10 @@ async def retry_sap_concur_invoice_v2(
         if response.is_success:
             outcome = str(payload.get("status") or "FAILED")
             retry_status = outcome if outcome in categories else "FAILED"
-            message = {
-                "SUCCESS": "Invoice retry completed.",
-                "SKIPPED": "The invoice already exists in Maconomy.",
-                "PARTIALLY_SUCCESS": "Invoice retry completed with failures. See execution history.",
-                "FAILED": "Invoice retry failed. See execution history.",
-            }[retry_status]
+            message = (
+                _invoice_v2_retry_summary(payload.get("counts"))
+                or "See execution history for the invoice retry outcome."
+            )
         else:
             message = (
                 f"Invoice retry returned HTTP {response.status_code}. "
@@ -1057,7 +1067,7 @@ async def retry_sap_concur_invoice_v2(
         action="manual_retry",
         user=current_user.username,
         service=integration.identifier_unique_name,
-        data={"invoice_id": invoice_id, "integration_id": str(integration.id)},
+        data={**date_filters, "integration_id": str(integration.id)},
         status=retry_status,
     )
     _set_flash(request, message, categories[retry_status])
@@ -2481,9 +2491,16 @@ class _InvoiceExecution:
     def result(self) -> str:
         if self.batch_result is not None:
             return self.batch_result
-        if self.is_retry:
+        if self.is_retry and len(self.invoices) == 1:
             return self.invoices[0].result
         return "Batch summary unavailable. See the recorded invoice outcomes."
+
+
+def _invoice_v2_retry_summary(counts: object) -> str | None:
+    try:
+        return RetryInvoiceSyncCounts.model_validate(counts).summary()
+    except ValidationError:
+        return None
 
 
 def _invoice_log_object(value: object) -> dict[str, Any]:
@@ -2581,14 +2598,24 @@ def _group_invoice_executions(
             executions[log.request_id] = execution
         details = _invoice_log_object(log.details)
         stage = _INVOICE_V2_STAGE_LABELS.get(log.processing_stage, "Invoice processing")
+        is_date_range_retry = (
+            log.action == InvoiceV2Action.RETRY_CREATE
+            and "start_date" in details
+            and "end_date" in details
+        )
         if (
-            log.action == InvoiceV2Action.CREATE
+            (log.action == InvoiceV2Action.CREATE or is_date_range_retry)
             and log.invoice_id == "N/A"
             and "invoice" not in details
         ):
             if execution.batch_status is None:
                 execution.batch_status = log.status
-                if log.status == InvoiceV2Status.SKIPPED:
+                if is_date_range_retry:
+                    execution.batch_result = (
+                        _invoice_v2_retry_summary(details.get("counts"))
+                        or f"{stage} failed."
+                    )
+                elif log.status == InvoiceV2Status.SKIPPED:
                     execution.batch_result = "No new invoices to process."
                 elif log.status in (
                     InvoiceV2Status.FAILED,

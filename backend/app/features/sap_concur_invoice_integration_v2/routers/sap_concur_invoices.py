@@ -1,6 +1,7 @@
 """Manual SAP Concur vendor invoice sync using the v2 Maconomy flow."""
 
 import uuid
+from collections import Counter
 from typing import Annotated, Any
 
 import httpx
@@ -20,7 +21,9 @@ from app.features.sap_concur_invoice_integration_v2.constants import (
     ProcessingStage,
 )
 from app.features.sap_concur_invoice_integration_v2.schemas.sap_concur_invoices import (
+    RetryInvoiceSyncCounts,
     RetryInvoiceSyncRequest,
+    RetryInvoiceSyncResponse,
 )
 from app.features.sap_concur_invoice_integration_v2.services import (
     integration_log_service,
@@ -31,7 +34,6 @@ from app.features.sap_concur_invoice_integration_v2.services.maconomy_invoice_se
     MaconomyInvoiceServiceError,
 )
 from app.features.sap_concur_invoice_integration_v2.services.sap_concur_invoice_service import (
-    SAPConcurInvoiceNotFoundError,
     SAPConcurInvoiceService,
     SAPConcurInvoiceServiceError,
 )
@@ -42,6 +44,7 @@ router = APIRouter(
     dependencies=[Depends(require_api_key)],
 )
 DatabaseSession = Annotated[AsyncSession, Depends(get_db)]
+_RETRY_DUPLICATE_CHECK_BATCH_SIZE = 100
 require_active_invoice_sync = Depends(
     require_active_integration_service(
         IntegrationServiceIdentifier.MACONOMY_SAP_CONCUR_INVOICE_V2_SYNC
@@ -355,88 +358,132 @@ async def sync_sap_concur_invoices(
     return response
 
 
+async def _filter_retry_synced(
+    session: AsyncSession,
+    maconomy_service: MaconomyInvoiceService,
+    entries: list[dict[str, Any]],
+    *,
+    request_id: uuid.UUID,
+) -> list[dict[str, Any]]:
+    pending = []
+    for offset in range(0, len(entries), _RETRY_DUPLICATE_CHECK_BATCH_SIZE):
+        batch = entries[offset : offset + _RETRY_DUPLICATE_CHECK_BATCH_SIZE]
+        invoice_ids = [_invoice_id(entry) for entry in batch]
+        matches = await maconomy_service.get_existing_invoice_ids(invoice_ids)
+        existing_by_id = {
+            str(match["sap_invoice_id"]).strip(): match
+            for match in matches
+            if match.get("sap_invoice_id")
+        }
+        for invoice_id, entry in zip(invoice_ids, batch, strict=True):
+            match = existing_by_id.get(invoice_id)
+            if match is None:
+                pending.append(entry)
+                continue
+            await _save_log(
+                session,
+                request_id=request_id,
+                invoice_id=invoice_id,
+                action=IntegrationAction.RETRY_CREATE,
+                status=IntegrationStatus.SKIPPED,
+                stage=ProcessingStage.INVOICE_CREATION,
+                message=f"Invoice {invoice_id} already exists in Maconomy (remark5 match)",
+                details={"precheck": {"sap_invoice_id": invoice_id, "maconomy": match}},
+            )
+    return pending
+
+
 @router.post(
     "/retry-invoice-sync",
-    response_model=dict[str, Any],
+    response_model=RetryInvoiceSyncResponse,
     dependencies=[require_active_invoice_sync],
 )
 async def retry_invoice_sync(
     session: DatabaseSession,
     request: RetryInvoiceSyncRequest,
     request_id: InvoiceExecutionId = None,
-) -> dict[str, Any]:
-    """Retry processing one SAP Concur invoice that is absent from Maconomy."""
-    invoice_id = request.invoice_id.strip()
-    if not invoice_id:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "invoice_id is required")
-
+) -> RetryInvoiceSyncResponse:
+    """Retry creating approved invoices in the selected modification window."""
     request_id = request_id or uuid.uuid4()
     action = IntegrationAction.RETRY_CREATE
+    date_details = request.model_dump(mode="json")
     stage = ProcessingStage.INVOICE_FETCH
-    operation = "fetch the invoice from SAP Concur"
+    operation = "fetch approved invoices from SAP Concur"
+    maconomy_service = MaconomyInvoiceService()
     try:
-        entry = await SAPConcurInvoiceService().get_invoice_details(invoice_id=invoice_id)
-        invoice_id = _invoice_id(entry) or invoice_id
-
-        stage = ProcessingStage.INVOICE_CREATION
-        operation = "check for the invoice in Maconomy"
-        maconomy_service = MaconomyInvoiceService()
-        matches = await maconomy_service.get_existing_invoice_ids([invoice_id])
-        match = next(
-            (
-                item for item in matches
-                if str(item.get("sap_invoice_id") or "").strip() == invoice_id
-            ),
-            None,
+        concur_service = SAPConcurInvoiceService()
+        invoice_ids = await concur_service.get_retry_invoice_ids(
+            start_date=request.start_date, end_date=request.end_date
         )
-        if match is not None:
-            message = "This invoice already exists in Maconomy."
-            await _save_log(
-                session,
-                request_id=request_id,
-                invoice_id=invoice_id,
-                action=action,
-                status=IntegrationStatus.SKIPPED,
-                stage=stage,
-                message=message,
-                details={"precheck": {"sap_invoice_id": invoice_id, "maconomy": match}},
-            )
-            return {
-                "invoice_id": invoice_id,
-                "status": IntegrationStatus.SKIPPED,
-                "message": message,
-                "invoice": None,
-                "lines": [],
-            }
+        entries = [
+            await concur_service.get_invoice_details(invoice_id=invoice_id)
+            for invoice_id in invoice_ids
+        ]
+        if entries:
+            stage = ProcessingStage.INVOICE_CREATION
+        operation = "check for existing invoices in Maconomy"
+        pending = await _filter_retry_synced(
+            session, maconomy_service, entries, request_id=request_id
+        )
 
         operation = "prepare invoice creation in Maconomy"
-        ((invoice, lines),) = await maconomy_service.create_invoices([entry])
+        results = await maconomy_service.create_invoices(pending) if pending else []
     except (SAPConcurInvoiceServiceError, MaconomyInvoiceServiceError, httpx.HTTPError) as exc:
-        if isinstance(exc, SAPConcurInvoiceNotFoundError):
-            status_code = status.HTTP_404_NOT_FOUND
-            message = "This invoice is not present in SAP Concur."
-        else:
-            status_code = status.HTTP_502_BAD_GATEWAY
-            message = f"Unable to {operation}."
+        message = f"Unable to {operation}."
         await _save_log(
             session,
             request_id=request_id,
-            invoice_id=invoice_id,
             action=action,
             status=IntegrationStatus.FAILED,
             stage=stage,
             message=message,
-            details={"stage": stage.value, "error": str(exc)[:1000]},
+            details={**date_details, "stage": stage.value, "error": str(exc)[:1000]},
         )
-        raise HTTPException(status_code, message) from exc
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, message) from exc
 
-    outcome, _, message = await _log_invoice(
-        session, entry, invoice, lines, request_id=request_id, action=action
+    outcomes: Counter[IntegrationStatus] = Counter()
+    invoice_stages: set[ProcessingStage] = set()
+    for entry, (invoice, lines) in zip(pending, results, strict=True):
+        outcome, invoice_stage, _ = await _log_invoice(
+            session, entry, invoice, lines, request_id=request_id, action=action
+        )
+        outcomes[outcome] += 1
+        invoice_stages.add(invoice_stage)
+
+    counts = RetryInvoiceSyncCounts(
+        matched=len(entries),
+        successful=outcomes[IntegrationStatus.SUCCESS],
+        skipped=len(entries) - len(pending),
+        partially_successful=outcomes[IntegrationStatus.PARTIALLY_SUCCESS],
+        failed=outcomes[IntegrationStatus.FAILED],
     )
-    return {
-        "invoice_id": invoice_id,
-        "status": outcome,
-        "message": message,
-        "invoice": invoice,
-        "lines": lines,
-    }
+    if counts.partially_successful or (counts.successful and counts.failed):
+        run_status = IntegrationStatus.PARTIALLY_SUCCESS
+    elif counts.failed:
+        run_status = IntegrationStatus.FAILED
+    elif counts.successful:
+        run_status = IntegrationStatus.SUCCESS
+    else:
+        run_status = IntegrationStatus.SKIPPED
+
+    stage = next(
+        (candidate for candidate in ProcessingStage if candidate in invoice_stages),
+        stage,
+    )
+    message = counts.summary()
+    await _save_log(
+        session,
+        request_id=request_id,
+        action=action,
+        status=run_status,
+        stage=stage,
+        message=message,
+        details={**date_details, "counts": counts.model_dump()},
+    )
+    return RetryInvoiceSyncResponse(
+        status=run_status,
+        message=message,
+        start_date=request.start_date,
+        end_date=request.end_date,
+        counts=counts,
+    )

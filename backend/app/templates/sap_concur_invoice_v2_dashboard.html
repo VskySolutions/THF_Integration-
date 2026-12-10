@@ -91,8 +91,8 @@
                         {% if not integration.is_active %}disabled{% endif %}
                         data-bs-toggle="modal" data-bs-target="#sapConcurInvoiceV2RetryModal"
                         data-dashboard-tooltip data-bs-placement="top"
-                        data-bs-title="Retry one SAP Concur invoice"
-                        aria-label="Retry one SAP Concur invoice">
+                        data-bs-title="Retry SAP Concur invoices by date"
+                        aria-label="Retry SAP Concur invoices by date">
                     <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16" aria-hidden="true"><path d="M8.5 1.5v3a1 1 0 0 0 1 1h3v8a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-12a1 1 0 0 1 1-1h3zm.121-1H4.5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h7a2 2 0 0 0 2-2V5.379a2 2 0 0 0-.586-1.414l-2.879-2.879A2 2 0 0 0 8.621.5"/><path fill-rule="evenodd" d="M8 12a.5.5 0 0 0 .5-.5V7.707l1.146 1.147a.5.5 0 0 0 .708-.708l-2-2a.5.5 0 0 0-.708 0l-2 2a.5.5 0 1 0 .708.708L7.5 7.707V11.5a.5.5 0 0 0 .5.5"/></svg>
                 </button>
             </div>
@@ -297,24 +297,26 @@
               action="{{ url_for('retry_sap_concur_invoice_v2', integration_id=integration.id) }}"
               id="sapConcurInvoiceV2RetryForm">
             <div class="modal-header">
-                <h2 class="modal-title fs-5" id="sapConcurInvoiceV2RetryModalLabel">Retry SAP Concur invoice</h2>
+                <h2 class="modal-title fs-5" id="sapConcurInvoiceV2RetryModalLabel">Retry SAP Concur invoices</h2>
                 <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
             </div>
             <div class="modal-body">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <p class="text-secondary small">
-                    Enter the SAP Concur invoice ID to retry its creation in Maconomy.
+                    Select a last-modified date range for approved SAP Concur invoices.
                 </p>
-                <label for="sapConcurInvoiceV2Id" class="form-label">SAP Concur invoice ID</label>
-                <input type="text" class="form-control font-monospace" id="sapConcurInvoiceV2Id"
-                       name="invoice_id" autocomplete="off"
-                       placeholder="Invoice ID" required>
+                <label for="sapConcurInvoiceV2StartDate" class="form-label">From date</label>
+                <input type="date" class="form-control mb-3" id="sapConcurInvoiceV2StartDate"
+                       name="start_date" required>
+                <label for="sapConcurInvoiceV2EndDate" class="form-label">To date</label>
+                <input type="date" class="form-control" id="sapConcurInvoiceV2EndDate"
+                       name="end_date" required>
             </div>
             <div class="modal-footer">
                 <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
                 <button type="submit" class="btn btn-primary" id="submitSapConcurInvoiceV2Retry">
                     <span class="spinner-border spinner-border-sm me-1 d-none" aria-hidden="true"></span>
-                    <span class="sap-concur-invoice-v2-retry-label">Retry invoice</span>
+                    <span class="sap-concur-invoice-v2-retry-label">Retry invoices</span>
                 </button>
             </div>
         </form>
@@ -375,7 +377,7 @@
         });
         detailModal.addEventListener('hidden.bs.modal', () => invoiceDetails.replaceChildren());
         $('#sapConcurInvoiceV2RetryModal').on('shown.bs.modal', function () {
-            $('#sapConcurInvoiceV2Id').trigger('focus');
+            $('#sapConcurInvoiceV2StartDate').trigger('focus');
         });
         $('#sapConcurInvoiceV2RetryForm').on('submit', function () {
             const submitButton = $('#submitSapConcurInvoiceV2Retry');
