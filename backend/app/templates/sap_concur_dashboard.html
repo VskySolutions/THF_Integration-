@@ -26,7 +26,7 @@
 
 {% macro status_badge(outcome) -%}
     {% set colors = {'SUCCESS': 'success', 'FAILED': 'danger', 'PARTIALLY_SUCCESS': 'warning'} %}
-    <span class="badge text-bg-{{ colors.get(outcome, 'secondary') }}">{{ 'Partial success' if outcome == 'PARTIALLY_SUCCESS' else outcome | capitalize }}</span>
+    <span class="badge text-bg-{{ colors.get(outcome, 'secondary') }}">{{ 'Partial success' if outcome == 'PARTIALLY_SUCCESS' else outcome | replace('_', ' ') | capitalize }}</span>
 {%- endmacro %}
 
 {% macro detail_field(label, value) -%}
@@ -90,8 +90,8 @@
                         id="openSapConcurRetryButton"
                         data-bs-toggle="modal" data-bs-target="#sapConcurRetryModal"
                         data-dashboard-tooltip data-bs-placement="top"
-                        data-bs-title="Retry one SAP Concur expense report"
-                        aria-label="Retry one SAP Concur expense report">
+                        data-bs-title="Retry SAP Concur expense reports"
+                        aria-label="Retry SAP Concur expense reports">
                     <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16" aria-hidden="true"><path d="M8.5 1.5v3a1 1 0 0 0 1 1h3v8a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-12a1 1 0 0 1 1-1h3zm.121-1H4.5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h7a2 2 0 0 0 2-2V5.379a2 2 0 0 0-.586-1.414l-2.879-2.879A2 2 0 0 0 8.621.5"/><path fill-rule="evenodd" d="M8 12a.5.5 0 0 0 .5-.5V7.707l1.146 1.147a.5.5 0 0 0 .708-.708l-2-2a.5.5 0 0 0-.708 0l-2 2a.5.5 0 1 0 .708.708L7.5 7.707V11.5a.5.5 0 0 0 .5.5"/></svg>
                 </button>
             </div>
@@ -160,7 +160,12 @@
                             <td data-order="{{ execution.recorded_at.timestamp() }}" class="text-nowrap">{{ utc_time(execution.recorded_at) }}</td>
                             <td data-search="{{ trigger }} {% for report in execution.reports %}{{ report.report_id }} {{ report.sheet_number or '' }} {% endfor %}">{{ trigger }}</td>
                             <td>{{ status_badge(execution.status.value) }}</td>
-                            <td>{{ execution.result }}</td>
+                            <td>
+                                {% if execution.retry_summary %}
+                                <div class="text-nowrap">{{ execution.retry_summary.start_date }} to {{ execution.retry_summary.end_date }}</div>
+                                {% endif %}
+                                {{ execution.result }}
+                            </td>
                             <td>
                                 <button type="button" class="btn btn-sm btn-outline-secondary text-nowrap view-expense-execution"
                                         aria-expanded="false" data-template="expense-execution-template-{{ loop.index }}">View details</button>
@@ -180,7 +185,7 @@
             <div id="expense-execution-{{ execution_index }}" class="expense-execution-details p-3">
                 {% if execution.reports %}
                 <div class="table-responsive">
-                    <table class="table table-sm align-middle mb-0">
+                    <table class="table table-sm align-middle mb-0 w-100"{% if execution.reports|length > 10 %} data-paginate-reports{% endif %}>
                         <thead>
                             <tr>
                                 <th scope="col">SAP Concur report</th>
@@ -195,7 +200,7 @@
                             {% set detail_id = 'expense-report-detail-' ~ execution_index ~ '-' ~ loop.index %}
                             <tr>
                                 <th scope="row">{{ report.report_id }}</th>
-                                <td>{{ report.sheet_number or '?' }}</td>
+                                <td>{{ report.sheet_number or '-' }}</td>
                                 <td>{{ status_badge(report.status.value) }}</td>
                                 <td>{{ report.result }}</td>
                                 <td>
@@ -225,6 +230,36 @@
                                             <h3 class="h6 fw-bold mb-3">Integration result</h3>
                                             <p class="detail-message mb-0">{{ report.result }}</p>
                                         </section>
+                                        {% if report.stages %}
+                                        <section class="modal-section">
+                                            <div class="row g-3">
+                                            {% for key, title in [('expense_sheet', 'Expense Sheet'), ('expense_lines', 'Expense Lines'), ('submission', 'Submission'), ('approval', 'Approval')] %}
+                                                {% set stage = report.stages.get(key) or {} %}
+                                                <div class="col-sm-6">
+                                                    <div class="card h-100">
+                                                        <div class="card-body">
+                                                            <h3 class="h6 card-title">{{ title }}</h3>
+                                                            {{ status_badge(stage.get('status') or 'Unavailable') }}
+                                                            {% if stage.get('error') %}
+                                                            <p class="small mt-2 mb-0 text-break">{{ stage.error }}</p>
+                                                            {% endif %}
+                                                            {% if key == 'expense_lines' and 'total' in stage and stage.status != 'SKIPPED' %}
+                                                            <p class="small mt-2 mb-0">{{ stage.succeeded_count }} of {{ stage.total }} processed, {{ stage.failed_count }} failed.</p>
+                                                            {% endif %}
+                                                            {% if stage.get('failed') %}
+                                                            <ul class="small mt-2 mb-0 ps-3">
+                                                                {% for line in stage.failed %}
+                                                                <li class="text-break">{{ line.expense_id or 'Expense line' }} · {{ line.message }}</li>
+                                                                {% endfor %}
+                                                            </ul>
+                                                            {% endif %}
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            {% endfor %}
+                                            </div>
+                                        </section>
+                                        {% endif %}
                                     </template>
                                 </td>
                             </tr>
@@ -262,24 +297,26 @@
               action="{{ url_for('retry_sap_concur_expense_report', integration_id=integration.id) }}"
               id="sapConcurRetryForm">
             <div class="modal-header">
-                <h2 class="modal-title fs-5" id="sapConcurRetryModalLabel">Retry SAP Concur expense report</h2>
+                <h2 class="modal-title fs-5" id="sapConcurRetryModalLabel">Retry SAP Concur expense reports</h2>
                 <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
             </div>
             <div class="modal-body">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <p class="text-secondary small">
-                    Enter the SAP Concur expense report ID to resume its synchronization with Maconomy.
+                    Select the Concur modification dates to retry approved and paid reports.
                 </p>
-                <label for="sapConcurReportId" class="form-label">SAP Concur report ID</label>
-                <input type="text" class="form-control font-monospace" id="sapConcurReportId"
-                       name="report_id" maxlength="200" autocomplete="off"
-                       placeholder="Expense report ID" required>
+                <label for="sapConcurStartDate" class="form-label">Date From</label>
+                <input type="date" class="form-control mb-3" id="sapConcurStartDate"
+                       name="start_date" required>
+                <label for="sapConcurEndDate" class="form-label">Date To</label>
+                <input type="date" class="form-control" id="sapConcurEndDate"
+                       name="end_date" required>
             </div>
             <div class="modal-footer">
                 <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
                 <button type="submit" class="btn btn-primary" id="submitSapConcurRetry">
                     <span class="spinner-border spinner-border-sm me-1 d-none" aria-hidden="true"></span>
-                    <span class="sap-concur-retry-label">Retry report</span>
+                    <span class="sap-concur-retry-label">Retry reports</span>
                 </button>
             </div>
         </form>
@@ -317,6 +354,9 @@
         $('#sapConcurActivityTable').on('click', '.view-expense-execution', function () {
             const row = executionTable.row(this.closest('tr'));
             if (row.child.isShown()) {
+                const details = document.getElementById(this.getAttribute('aria-controls'));
+                const reports = details?.querySelector('[data-paginate-reports]');
+                if (reports) $(reports).DataTable().destroy();
                 row.child.remove();
                 this.setAttribute('aria-expanded', 'false');
                 this.removeAttribute('aria-controls');
@@ -327,6 +367,15 @@
             const template = document.getElementById(this.dataset.template);
             const details = template.content.firstElementChild.cloneNode(true);
             row.child(details).show();
+            const reports = details.querySelector('[data-paginate-reports]');
+            if (reports) {
+                $(reports).DataTable({
+                    pageLength: 10,
+                    ordering: false,
+                    searching: false,
+                    layout: { topStart: null, topEnd: null, bottomStart: 'info', bottomEnd: 'paging' }
+                });
+            }
             this.setAttribute('aria-expanded', 'true');
             this.setAttribute('aria-controls', details.id);
             this.textContent = 'Hide details';
@@ -339,7 +388,7 @@
         });
         detailModal.addEventListener('hidden.bs.modal', () => reportDetails.replaceChildren());
         $('#sapConcurRetryModal').on('shown.bs.modal', function () {
-            $('#sapConcurReportId').trigger('focus');
+            $('#sapConcurStartDate').trigger('focus');
         });
         $('#sapConcurRetryForm').on('submit', function () {
             const submitButton = $('#submitSapConcurRetry');

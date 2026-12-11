@@ -1,18 +1,10 @@
-"""Retry-resume workflow for SAP Concur -> Maconomy expense sync (Req[#16]).
-
-Single-report retry: resolves the report's owner, inspects the live Maconomy
-sheet state (submitted/approved), and resumes from the appropriate stage
-(sheet creation -> line reconciliation -> submission -> approval) without
-repeating completed stages. Duplicate prevention: existence re-check before
-sheet creation, `expensesheetlinetext10` line dedupe, idempotent ALREADY_*
-submit/approve. Exactly ONE consolidated `action=RETRY_CREATE` integration-log row
-is written per attempt (FR-18/FR-19/FR-20).
-"""
+"""Retry eligible Concur reports and resume each from its Maconomy sheet state."""
 
 import uuid
+from collections import Counter
+from datetime import date
 from typing import Any
 
-from fastapi import HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.features.sap_concur_integration.constants import (
@@ -103,42 +95,130 @@ def _classify_sheet_state(
 
 
 async def retry_expense_report_sync(
-    session: AsyncSession, *, report_id: str, request_id: uuid.UUID | None = None
-) -> dict[str, Any]:
-    """Retry-resume one SAP Concur report into Maconomy (Req[#16])."""
+    session: AsyncSession,
+    *,
+    start_date: date,
+    end_date: date,
+    request_id: uuid.UUID | None = None,
+) -> tuple[dict[str, Any], bool]:
+    request_id = request_id or uuid.uuid4()
+    reports: list[dict[str, Any]] = []
+    discovery_error = None
     async with integration_log_service.capture_execution_warnings(
         session, request_id=request_id
     ):
-        with integration_log_service.capture_report_warnings():
-            try:
-                return await _run_retry_expense_report_sync(session, report_id=report_id)
-            except HTTPException:
-                # Inner paths already wrote their single log row before raising.
-                raise
-            except Exception as exc:
-                # Gap protection: unexpected error that bypassed all inner log paths.
-                await integration_log_service.rollback_failed_write(session)
-                await _safe_retry_log(
-                    session,
-                    report_id=report_id,
-                    integration_status=IntegrationStatus.FAILED,
-                    message=f"Retry processing failed: {exc}",
-                    processing_stage=ProcessingStage.EXPENSE_SHEET_CREATION,
-                    details=build_sheet_not_created_details(
-                        f"Retry processing failed: {exc}",
-                        downstream_error="Unexpected error",
-                    ),
-                )
-                raise
+        try:
+            candidates = await SAPConcurService().get_retry_candidate_expense_reports_from_sap_concur(
+                start_date=start_date, end_date=end_date
+            )
+        except Exception as exc:
+            discovery_error = truncate_error(exc) or type(exc).__name__
+        else:
+            for candidate in candidates:
+                report_id = str(candidate["ID"]).strip()
+                owner_login_id = str(candidate.get("OwnerLoginID") or "").strip()
+                with integration_log_service.capture_report_warnings():
+                    try:
+                        outcome = await _run_retry_expense_report_sync(
+                            session, report_id_norm=report_id, owner_login_id=owner_login_id
+                        )
+                    except Exception as exc:
+                        await integration_log_service.rollback_failed_write(session)
+                        outcome = await _fail_report(
+                            session, report_id, owner_login_id, f"Retry processing failed: {exc}"
+                        )
+                reports.append(outcome)
+
+        outcomes = Counter(report["status"] for report in reports)
+        counts = {
+            "matched": len(reports),
+            "successful": outcomes[IntegrationStatus.SUCCESS.value],
+            "partially_successful": outcomes[IntegrationStatus.PARTIALLY_SUCCESS.value],
+            "failed": outcomes[IntegrationStatus.FAILED.value],
+            "skipped": outcomes[IntegrationStatus.SKIPPED.value],
+        }
+        stage = ProcessingStage.COMPLETED if reports else ProcessingStage.REPORT_FETCH
+        if discovery_error is not None:
+            outcome_status = IntegrationStatus.FAILED
+            message = "Unable to fetch eligible expense reports from SAP Concur."
+        elif not reports:
+            outcome_status = IntegrationStatus.SKIPPED
+            message = "No approved and paid expense reports found for the selected dates."
+        else:
+            if counts["partially_successful"] or (counts["successful"] and counts["failed"]):
+                outcome_status = IntegrationStatus.PARTIALLY_SUCCESS
+            elif counts["failed"]:
+                outcome_status = IntegrationStatus.FAILED
+            elif counts["successful"]:
+                outcome_status = IntegrationStatus.SUCCESS
+            else:
+                outcome_status = IntegrationStatus.SKIPPED
+            message = (
+                f'{counts["matched"]} reports: {counts["successful"]} successful, '
+                f'{counts["partially_successful"]} partially successful, '
+                f'{counts["failed"]} failed, {counts["skipped"]} skipped.'
+            )
+
+        execution = {
+            "start_date": start_date.isoformat(),
+            "end_date": end_date.isoformat(),
+            "counts": counts,
+        }
+        details: dict[str, Any] = {"retry_execution": execution}
+        if discovery_error is not None:
+            details["error"] = discovery_error
+        await integration_log_service.create_log(
+            session,
+            mapping_id=None,
+            report_id="N/A",
+            action=IntegrationAction.RETRY_CREATE,
+            status=outcome_status,
+            processing_stage=stage,
+            message=message,
+            details=details,
+        )
+
+    return {
+        **execution,
+        "request_id": str(request_id),
+        "status": outcome_status.value,
+        "message": message,
+        "reports": reports,
+    }, discovery_error is not None
+
+
+async def _fail_report(
+    session: AsyncSession,
+    report_id: str,
+    owner_login_id: str,
+    message: str,
+    stage: ProcessingStage = ProcessingStage.EXPENSE_SHEET_CREATION,
+) -> dict[str, Any]:
+    await _safe_retry_log(
+        session,
+        report_id=report_id,
+        integration_status=IntegrationStatus.FAILED,
+        message=message,
+        processing_stage=stage,
+        employeeemail=owner_login_id,
+        details=build_sheet_not_created_details(message),
+    )
+    return {
+        "report_id": report_id,
+        "status": IntegrationStatus.FAILED.value,
+        "resume_stage": stage.value,
+        "message": message,
+        "result": None,
+    }
 
 
 async def _run_retry_expense_report_sync(
-    session: AsyncSession, *, report_id: str
+    session: AsyncSession, *, report_id_norm: str, owner_login_id: str
 ) -> dict[str, Any]:
     # --- Shared workflow locals (WO[#16.2] 4.4) ---
     abort_reason: str | None = None
     user_id: str | None = None
-    employee_email: str | None = None
+    employee_email = owner_login_id
     employee_number: str | None = None
     mapping = None
     existing_lines_count: int | None = None
@@ -153,95 +233,19 @@ async def _run_retry_expense_report_sync(
         "failure_count": 0,
     }
 
-    # ============ Stage 1 — candidates + report match (FR-2..FR-5) ============
-    report_id_norm = str(report_id).strip()
-    try:
-        candidates = (
-            await SAPConcurService().get_retry_candidate_expense_reports_from_sap_concur()
-        )
-    except Exception as exc:
-        message = f"Failed to fetch retry candidate reports from SAP Concur: {exc}"
-        await _safe_retry_log(
-            session,
-            report_id=report_id_norm,
-            integration_status=IntegrationStatus.FAILED,
-            message=message,
-            processing_stage=ProcessingStage.REPORT_FETCH,
-            details=build_sheet_not_created_details(message),
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=message
-        ) from exc
-
-    match = next(
-        (
-            c
-            for c in candidates
-            if str(c.get("ID") or "").strip() == report_id_norm
-        ),
-        None,
-    )
-    if match is None:
-        # FR-5: not found — log once, return structured FAILED response.
-        message = (
-            f"No SAP Concur expense report found with report_id: {report_id_norm}"
-        )
-        await _safe_retry_log(
-            session,
-            report_id=report_id_norm,
-            integration_status=IntegrationStatus.FAILED,
-            message=message,
-            processing_stage=ProcessingStage.REPORT_FETCH,
-            details={
-                "expense_sheet": {
-                    "status": "SKIPPED",
-                    "expensesheetnumber": None,
-                    "error": truncate_error(message),
-                },
-                "expense_lines": {
-                    "status": "SKIPPED",
-                    "error": "Not processed: report not found",
-                },
-                "submission": {
-                    "status": "SKIPPED",
-                    "error": "Not processed: report not found",
-                },
-                "approval": {
-                    "status": "SKIPPED",
-                    "error": "Not processed: report not found",
-                },
-            },
-        )
-        return {
-            "report_id": report_id_norm,
-            "status": IntegrationStatus.FAILED.value,
-            "resume_stage": ProcessingStage.REPORT_FETCH.value,
-            "message": message,
-            "result": None,
-        }
-
-    owner_login_id = str(match.get("OwnerLoginID") or "").strip()
-    employee_email = owner_login_id
-
     # ============ Stage 2 — Maconomy sheet state (FR-6/FR-7) ============
     try:
         sheets = await MaconomyService().get_expense_sheets_by_report_ids(
             [report_id_norm]
         )
     except Exception as exc:
-        message = f"Failed to fetch Maconomy expense sheets: {exc}"
-        await _safe_retry_log(
+        return await _fail_report(
             session,
-            report_id=report_id_norm,
-            integration_status=IntegrationStatus.FAILED,
-            message=message,
-            processing_stage=ProcessingStage.REPORT_FETCH,
-            employeeemail=owner_login_id,
-            details=build_sheet_not_created_details(message),
+            report_id_norm,
+            owner_login_id,
+            f"Failed to fetch Maconomy expense sheets: {exc}",
+            ProcessingStage.REPORT_FETCH,
         )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=message
-        ) from exc
 
     sheet = next(
         (
@@ -319,33 +323,16 @@ async def _run_retry_expense_report_sync(
                 report_id_norm, user_id, context_type="TRAVELER"
             )
         except Exception as exc:
-            message = f"Failed to fetch SAP Concur report details: {exc}"
-            await _safe_retry_log(
+            return await _fail_report(
                 session,
-                report_id=report_id_norm,
-                integration_status=IntegrationStatus.FAILED,
-                message=message,
-                processing_stage=ProcessingStage.EXPENSE_SHEET_CREATION,
-                employeeemail=owner_login_id,
-                details=build_sheet_not_created_details(message),
+                report_id_norm,
+                owner_login_id,
+                f"Failed to fetch SAP Concur report details: {exc}",
             )
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=message
-            ) from exc
 
         if report_detail is None:
-            message = "SAP Concur report not found"
-            await _safe_retry_log(
-                session,
-                report_id=report_id_norm,
-                integration_status=IntegrationStatus.FAILED,
-                message=message,
-                processing_stage=ProcessingStage.EXPENSE_SHEET_CREATION,
-                employeeemail=owner_login_id,
-                details=build_sheet_not_created_details(message),
-            )
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail=message
+            return await _fail_report(
+                session, report_id_norm, owner_login_id, "SAP Concur report not found"
             )
 
         try:
@@ -353,19 +340,12 @@ async def _run_retry_expense_report_sync(
                 [owner_login_id]
             )
         except Exception as exc:
-            message = f"Failed to fetch Maconomy employees: {exc}"
-            await _safe_retry_log(
+            return await _fail_report(
                 session,
-                report_id=report_id_norm,
-                integration_status=IntegrationStatus.FAILED,
-                message=message,
-                processing_stage=ProcessingStage.EXPENSE_SHEET_CREATION,
-                employeeemail=owner_login_id,
-                details=build_sheet_not_created_details(message),
+                report_id_norm,
+                owner_login_id,
+                f"Failed to fetch Maconomy employees: {exc}",
             )
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=message
-            ) from exc
 
         matched = map_owner_to_maconomy_employee(owner_login_id, employees)
         if matched is None:
@@ -416,19 +396,12 @@ async def _run_retry_expense_report_sync(
                 [report_id_norm]
             )
         except Exception as exc:
-            message = f"Failed to re-check Maconomy expense sheets before creation: {exc}"
-            await _safe_retry_log(
+            return await _fail_report(
                 session,
-                report_id=report_id_norm,
-                integration_status=IntegrationStatus.FAILED,
-                message=message,
-                processing_stage=ProcessingStage.EXPENSE_SHEET_CREATION,
-                employeeemail=owner_login_id,
-                details=build_sheet_not_created_details(message),
+                report_id_norm,
+                owner_login_id,
+                f"Failed to re-check Maconomy expense sheets before creation: {exc}",
             )
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=message
-            ) from exc
 
         recheck_sheet = next(
             (
@@ -502,20 +475,12 @@ async def _run_retry_expense_report_sync(
                     report_detail, employee_number=employee_number
                 )
             except MaconomyServiceError as exc:
-                message = f"Failed to create Maconomy expense sheet: {exc}"
-                await _safe_retry_log(
+                return await _fail_report(
                     session,
-                    report_id=report_id_norm,
-                    integration_status=IntegrationStatus.FAILED,
-                    message=message,
-                    processing_stage=ProcessingStage.EXPENSE_SHEET_CREATION,
-                    employeeemail=owner_login_id,
-                    details=build_sheet_not_created_details(message),
+                    report_id_norm,
+                    owner_login_id,
+                    f"Failed to create Maconomy expense sheet: {exc}",
                 )
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail="Unable to create or reconcile the expense sheet in Maconomy",
-                ) from exc
 
             try:
                 records = maconomy_result["panes"]["card"]["records"]
@@ -837,14 +802,14 @@ async def _run_retry_expense_report_sync(
             "status": submission_status or "SKIPPED",
             "submitted": bool(submission.get("submitted")),
             "error": truncate_error(submission.get("message"))
-            if (submission_status or "SKIPPED") == "FAILED"
+            if submission_status in {"FAILED", "SKIPPED"}
             else None,
         },
         "approval": {
             "status": approval_status or "SKIPPED",
             "approved": bool(approval.get("approved")),
             "error": truncate_error(approval.get("message"))
-            if (approval_status or "SKIPPED") == "FAILED"
+            if approval_status in {"FAILED", "SKIPPED"}
             else None,
         },
         "retry": {

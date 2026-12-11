@@ -55,6 +55,7 @@ from app.features.sap_concur_integration.models import (
     SAPConcurExpensesheetExpenseReportMapping,
     SAPConcurIntegrationLog,
 )
+from app.features.sap_concur_integration.schemas.sap_concur import RetryExpenseReportRequest
 from app.features.sap_concur_invoice_integration.models import (
     SAPConcurInvoiceIntegrationLog,
 )
@@ -1084,10 +1085,11 @@ async def retry_sap_concur_expense_report(
     request: Request,
     current_user: AuthenticatedUser,
     csrf_token: Annotated[str, Form(min_length=1)],
-    report_id: Annotated[str, Form(min_length=1, max_length=200)],
+    start_date: Annotated[str, Form()],
+    end_date: Annotated[str, Form()],
     session: Annotated[AsyncSession, Depends(get_db)],
 ) -> RedirectResponse:
-    """Manually retry one SAP Concur expense report synchronization."""
+    """Manually retry SAP Concur expense reports in a selected date range."""
     if not valid_csrf_token(request, csrf_token):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1113,10 +1115,12 @@ async def retry_sap_concur_expense_report(
         request.url_for("integration_logs", integration_id=integration.id),
         status_code=status.HTTP_303_SEE_OTHER,
     )
-    normalized_report_id = report_id.strip()
-    if not normalized_report_id:
-        _set_flash(request, "Enter a valid SAP Concur report ID.", "danger")
+    try:
+        retry_request = RetryExpenseReportRequest(start_date=start_date, end_date=end_date)
+    except ValidationError:
+        _set_flash(request, "Enter valid dates with Date From on or before Date To.", "danger")
         return redirect
+    date_filters = retry_request.model_dump(mode="json")
 
     settings = get_settings()
     sync_path = (
@@ -1124,9 +1128,10 @@ async def retry_sap_concur_expense_report(
         "/sap-concur/retry-expense-report-sync"
     )
     activity_data = {
-        "report_id": normalized_report_id,
+        **date_filters,
         "integration_id": str(integration.id),
     }
+    retry_status = "FAILED"
     try:
         async with httpx.AsyncClient(
             base_url=settings.scheduler_api_url,
@@ -1137,57 +1142,23 @@ async def retry_sap_concur_expense_report(
             },
             timeout=httpx.Timeout(settings.scheduler_request_timeout_seconds),
         ) as client:
-            response = await client.post(
-                sync_path,
-                json={"report_id": normalized_report_id},
-            )
+            response = await client.post(sync_path, json=date_filters)
     except httpx.RequestError:
-        await log_activity(
-            session,
-            action="manual_retry",
-            user=current_user.username,
-            service=integration.identifier_unique_name,
-            data=activity_data,
-            status="FAILED",
+        retry_message = (
+            "The expense retry API did not respond. Check execution history before retrying again."
         )
-        _set_flash(
-            request,
-            "The SAP Concur integration API could not be reached. Please try again.",
-            "danger",
+    else:
+        payload_value = _json_response_value(response)
+        payload = payload_value if isinstance(payload_value, dict) else {}
+        if request_id := payload.get("request_id"):
+            activity_data["request_id"] = str(request_id)
+        if response.is_success:
+            retry_status = str(payload.get("status") or "FAILED")
+        retry_message = payload.get("message") or (
+            "See execution history for the expense retry outcome."
+            if response.is_success
+            else f"Expense report retry returned HTTP {response.status_code}."
         )
-        return redirect
-
-    payload_value = _json_response_value(response)
-    payload = payload_value if isinstance(payload_value, dict) else {}
-    if not response.is_success:
-        await log_activity(
-            session,
-            action="manual_retry",
-            user=current_user.username,
-            service=integration.identifier_unique_name,
-            data=activity_data,
-            status="FAILED",
-        )
-        _set_flash(
-            request,
-            f"Expense report retry returned HTTP {response.status_code}. "
-            "See execution history if the retry was recorded.",
-            "danger",
-        )
-        return redirect
-
-    retry_status = str(payload.get("status") or "FAILED").upper()
-    retry_message = {
-        "SUCCESS": "Expense report retry completed.",
-        "SKIPPED": "Expense report retry was skipped. See execution history.",
-        "PARTIALLY_SUCCESS": "Expense report retry completed with failures. See execution history.",
-    }.get(retry_status, "Expense report retry failed. See execution history.")
-    if retry_status == ExpenseReportStatus.SKIPPED:
-        retry_message = _expense_report_known_result(
-            retry_status,
-            str(payload.get("message") or ""),
-            payload.get("resume_stage"),
-        ) or retry_message
     activity_status = {
         "SUCCESS": "SUCCESS",
         "SKIPPED": "SUCCESS",
@@ -2638,6 +2609,7 @@ class _ExpenseReportOutcome:
     recorded_at: datetime
     status: ExpenseReportStatus
     result: str
+    stages: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -2647,9 +2619,13 @@ class _ExpenseReportExecution:
     reports: list[_ExpenseReportOutcome] = field(default_factory=list)
     batch_status: ExpenseReportStatus | None = None
     batch_result: str | None = None
+    retry_summary: dict[str, Any] | None = None
+    request_id: uuid.UUID | None = None
 
     @property
     def status(self) -> ExpenseReportStatus:
+        if self.retry_summary is not None and self.batch_status is not None:
+            return self.batch_status
         if self.batch_status == ExpenseReportStatus.FAILED:
             return self.batch_status
         statuses = {report.status for report in self.reports}
@@ -2668,7 +2644,7 @@ class _ExpenseReportExecution:
     def result(self) -> str:
         if self.batch_result is not None:
             return self.batch_result
-        if self.is_retry and self.reports:
+        if self.is_retry and len(self.reports) == 1:
             return self.reports[0].result
         count = len(self.reports)
         label = "report" if count == 1 else "reports"
@@ -2767,8 +2743,21 @@ def _group_expense_report_executions(
                     ExpenseReportAction.RETRY_CREATE,
                     ExpenseReportAction.RETRY,
                 ),
+                request_id=log.request_id,
             )
             executions[log.request_id] = execution
+
+        details = log.details if isinstance(log.details, dict) else {}
+        retry_summary = details.get("retry_execution")
+        if (
+            execution.is_retry
+            and log.report_id == "N/A"
+            and isinstance(retry_summary, dict)
+        ):
+            execution.retry_summary = retry_summary
+            execution.batch_status = log.status
+            execution.batch_result = log.message
+            continue
 
         is_batch = (
             log.action == ExpenseReportAction.CREATE
@@ -2788,6 +2777,7 @@ def _group_expense_report_executions(
                     recorded_at=recorded_at,
                     status=log.status,
                     result=result,
+                    stages=details if execution.is_retry else {},
                 )
             )
     return list(executions.values())

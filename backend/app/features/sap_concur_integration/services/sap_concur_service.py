@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Awaitable, Callable, ClassVar, TypeVar
 
 import asyncio
@@ -604,38 +604,33 @@ class SAPConcurService:
 
         return await self._get_all_expense_reports_paged(client, params)
 
-    # Retry API
-    # Get approved expense reports from SAP Concur for retry processing
     async def get_retry_candidate_expense_reports_from_sap_concur(
-        self,
+        self, *, start_date: date, end_date: date
     ) -> list[dict[str, Any]]:
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                return await self._get_retry_candidate_expense_reports(
-                    client,
-                )
-        except httpx.HTTPError as exc:
-            raise SAPConcurServiceError(f"SAP Concur request failed: {exc!r}") from exc
-
-
-    async def _get_retry_candidate_expense_reports(
-        self,
-        client: httpx.AsyncClient,
-    ) -> list[dict[str, Any]]:
-        """
-        Fetch Concur expense reports with approvalStatusCode=A_APPR.
-
-        No date window (retry must reach older failed reports — OQ1).
-        Pages past limit=100 so no matching report is missed (FR-2).
-        """
+        """Find approved, paid expense reports using the selected modification dates."""
         params = {
             "user": "ALL",
+            "modifiedDateAfter": start_date.isoformat(),
+            "modifiedDateBefore": end_date.isoformat(),
             "approvalStatusCode": "A_APPR",
             "paymentStatusCode": "P_PAID",
             "limit": 100,
         }
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                rows = await self._get_all_expense_reports_paged(client, params)
+        except httpx.HTTPError as exc:
+            raise SAPConcurServiceError(f"SAP Concur request failed: {exc!r}") from exc
 
-        return await self._get_all_expense_reports_paged(client, params)
+        reports: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            report_id = str(row.get("ID") or "").strip()
+            if not report_id:
+                raise SAPConcurServiceError(
+                    "A SAP Concur retry candidate is missing its report ID"
+                )
+            reports.setdefault(report_id, row)
+        return list(reports.values())
 
 
     async def get_user_id_by_login_id(self, owner_login_id: str) -> str:

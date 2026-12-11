@@ -1,7 +1,7 @@
 import uuid
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.features.sap_concur_integration.constants import (
     IntegrationAction,
@@ -859,15 +859,16 @@ async def _raise_expense_sheet_creation_error(
 async def retry_expense_report_sync(
     session: DatabaseSession,
     request: RetryExpenseReportRequest,
+    response: Response,
     request_id: ExpenseExecutionId = None,
 ) -> dict[str, Any]:
-    """Retry-resume a single SAP Concur report into Maconomy (Req[#16])."""
-    report_id = request.report_id.strip()
-    if not report_id:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="report_id is required",
-        )
-    return await retry_expense_report_service.retry_expense_report_sync(
-        session, report_id=report_id, request_id=request_id
+    """Retry eligible SAP Concur reports in the selected date range."""
+    result, discovery_failed = await retry_expense_report_service.retry_expense_report_sync(
+        session,
+        start_date=request.start_date,
+        end_date=request.end_date,
+        request_id=request_id,
     )
+    if discovery_failed:
+        response.status_code = status.HTTP_502_BAD_GATEWAY
+    return result
