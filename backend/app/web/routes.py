@@ -2441,6 +2441,7 @@ class _InvoiceExecution:
     invoices: list[_InvoiceActivity] = field(default_factory=list)
     batch_status: InvoiceV2Status | None = None
     batch_result: str | None = None
+    retry_date_range: tuple[str, str] | None = None
 
     @property
     def status(self) -> InvoiceV2Status:
@@ -2582,6 +2583,15 @@ def _group_invoice_executions(
             if execution.batch_status is None:
                 execution.batch_status = log.status
                 if is_date_range_retry:
+                    start_date = details.get("start_date")
+                    end_date = details.get("end_date")
+                    if (
+                        isinstance(start_date, str)
+                        and isinstance(end_date, str)
+                        and start_date
+                        and end_date
+                    ):
+                        execution.retry_date_range = (start_date, end_date)
                     execution.batch_result = (
                         _invoice_v2_retry_summary(details.get("counts"))
                         or f"{stage} failed."

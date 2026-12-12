@@ -14,14 +14,52 @@
     }
     .system-pill { background: #f1f4f8; border: 1px solid var(--falcon-border); border-radius: .45rem; color: #435067; padding: .35rem .65rem; }
     .dashboard-action-btn { align-items: center; display: inline-flex; height: 2.5rem; justify-content: center; padding: 0; width: 2.5rem; }
-    .vendor-execution-details { background: #f7f9fc; border: 1px solid var(--falcon-border); border-radius: .65rem; }
     .vendor-result { min-width: 12rem; overflow-wrap: anywhere; white-space: pre-wrap; }
+    .detail-label { color: var(--falcon-muted); font-size: .7rem; font-weight: 750; letter-spacing: .05em; text-transform: uppercase; }
+    .detail-value { color: var(--falcon-ink); overflow-wrap: anywhere; }
+    .modal-section + .modal-section { border-top: 1px solid var(--falcon-border); margin-top: 1.25rem; padding-top: 1.25rem; }
+    .execution-details-modal .modal-dialog { max-width: min(55rem, calc(100% - 2 * var(--bs-modal-margin))); }
+    .execution-details-modal .modal-content { height: min(36rem, 100%); }
 </style>
 {% endblock %}
 
 {% macro utc_time(timestamp) -%}{{ timestamp.astimezone(utc).strftime('%d %b %Y, %H:%M:%S') }}{%- endmacro %}
 {% macro outcome_badge(outcome, label) -%}
     <span class="badge rounded-pill {{ 'text-bg-success' if outcome == 'SUCCESS' else ('text-bg-danger' if outcome == 'FAILED' else 'text-bg-secondary') }}">{{ label }}</span>
+{%- endmacro %}
+
+{% macro detail_field(label, value) -%}
+    <div class="col-sm-6">
+        <div class="detail-label">{{ label }}</div>
+        <div class="detail-value mt-1">{{ value }}</div>
+    </div>
+{%- endmacro %}
+
+{% macro vendor_details(log, trigger, detail_id) -%}
+    <template id="{{ detail_id }}">
+        <section class="modal-section">
+            <h3 class="h6 fw-bold mb-3">Operation</h3>
+            <div class="row g-3">
+                {{ detail_field('Time (UTC)', utc_time(log.created_on_utc)) }}
+                {{ detail_field('Trigger', trigger) }}
+                <div class="col-sm-6">
+                    <div class="detail-label">Status</div>
+                    <div class="mt-1">{{ outcome_badge(log.status.value, log.status.value | title) }}</div>
+                </div>
+            </div>
+        </section>
+        <section class="modal-section">
+            <h3 class="h6 fw-bold mb-3">Vendor references</h3>
+            <div class="row g-3">
+                {{ detail_field('SAP Concur vendor code', log.sap_concur_vendor_code or '-') }}
+                {{ detail_field('Maconomy vendor code', log.maconomy_vendor_code or '-') }}
+            </div>
+        </section>
+        <section class="modal-section">
+            <h3 class="h6 fw-bold mb-3">Integration result</h3>
+            <p class="vendor-result mb-0">{{ log.message or 'No result message recorded' }}</p>
+        </section>
+    </template>
 {%- endmacro %}
 
 {% block body %}
@@ -139,7 +177,7 @@
                 <table id="sapConcurVendorExecutionTable" class="table table-hover align-middle w-100">
                     <thead><tr>
                         <th scope="col">Time (UTC)</th><th scope="col">Execution</th>
-                        <th scope="col">Vendors</th><th scope="col">Success</th><th scope="col">Failed</th>
+                        <th scope="col">Vendors Processed</th><th scope="col">Success</th><th scope="col">Failed</th>
                         <th scope="col">Skipped</th><th scope="col" data-orderable="false" data-searchable="false">Details</th>
                     </tr></thead>
                     <tbody>
@@ -156,18 +194,19 @@
                             <span class="badge rounded-pill {{ 'text-bg-warning' if execution.is_retry else 'text-bg-primary' }}">{{ execution_type }}</span>
                             {% for log in execution.messages %}
                             <div class="small mt-1">
-                                {{ outcome_badge(log.status.value, log.status.value | title) }}
                                 <span class="vendor-result">{{ log.message }}</span>
                             </div>
                             {% endfor %}
                         </td>
                         <td>{{ execution.vendor_count }}</td>
-                        {% for outcome, count in execution.vendor_counts_by_status.items() %}
-                        <td data-order="{{ count }}">{{ outcome_badge(outcome.value, count) }}</td>
+                        {% for outcome in ('SUCCESS', 'FAILED', 'SKIPPED') %}
+                        {% set count = execution.vendor_counts_by_status.get(outcome, 0) %}
+                        <td data-order="{{ count }}">{{ outcome_badge(outcome, count) }}</td>
                         {% endfor %}
                         <td>
-                            <button type="button" class="btn btn-sm btn-outline-secondary text-nowrap view-vendor-execution"
-                                    aria-expanded="false" data-details-template="vendor-execution-template-{{ loop.index }}">View details</button>
+                            <button type="button" class="btn btn-sm btn-outline-secondary text-nowrap"
+                                    data-bs-toggle="modal" data-bs-target="#activityDetailModal"
+                                    data-template="vendor-execution-{{ loop.index }}-template">View details</button>
                         </td>
                     </tr>
                     {% endfor %}
@@ -178,50 +217,133 @@
     </section>
 
     {% for execution in executions %}
-    <template id="vendor-execution-template-{{ loop.index }}">
-        <div id="vendor-execution-details-{{ loop.index }}" class="vendor-execution-details p-3">
-            {% if execution.vendor_logs %}
-            <div class="table-responsive">
-                <table class="table table-sm align-middle mb-0">
-                    <thead>
-                        <tr>
-                            <th scope="col">Concur vendor code</th>
-                            <th scope="col">Maconomy vendor code</th>
-                            <th scope="col">Status</th>
-                            <th scope="col">Result</th>
-                            <th scope="col">Time (UTC)</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                    {% for log in execution.vendor_logs %}
-                        <tr>
-                            <td>{{ log.sap_concur_vendor_code or '—' }}</td>
-                            <td>{{ log.maconomy_vendor_code or '—' }}</td>
-                            <td>{{ outcome_badge(log.status.value, log.status.value | title) }}</td>
-                            <td class="vendor-result">{{ log.message or 'No result message recorded' }}</td>
-                            <td class="text-nowrap">{{ utc_time(log.created_on_utc) }}</td>
-                        </tr>
-                    {% endfor %}
-                    </tbody>
-                </table>
-            </div>
-            {% if execution.vendor_count > 10 %}
-            <nav class="d-flex flex-wrap gap-2 align-items-center justify-content-between mt-3" aria-label="Vendor records pagination">
-                <span class="small text-secondary vendor-page-range" role="status"></span>
-                <div class="d-flex gap-2">
-                    <button type="button" class="btn btn-sm btn-outline-secondary vendor-page-previous">Previous</button>
-                    <button type="button" class="btn btn-sm btn-outline-secondary vendor-page-next">Next</button>
+        {% set execution_id = 'vendor-execution-' ~ loop.index %}
+        {% set trigger = 'Manual retry' if execution.is_retry else 'Scheduled sync' %}
+        {% set first_log = utc_time(execution.first_log_at) %}
+        {% set last_log = utc_time(execution.last_log_at) %}
+        {% set vendor_page_size = 10 %}
+        {% set vendors_by_status = dict(execution.vendor_logs | groupby('status.value')) %}
+        {% set tabs = [('SUCCESS', 'Success'), ('SKIPPED', 'Skipped'), ('FAILED', 'Failed')] %}
+        <template id="{{ execution_id }}-template">
+            <ul class="nav nav-tabs mb-3" role="tablist" aria-label="Execution details">
+                <li class="nav-item" role="presentation">
+                    <button class="nav-link active" type="button" id="{{ execution_id }}-summary-tab"
+                            data-bs-toggle="tab" data-bs-target="#{{ execution_id }}-summary"
+                            role="tab" aria-controls="{{ execution_id }}-summary" aria-selected="true">Details</button>
+                </li>
+                {% for status, label in tabs %}
+                {% set tab_id = execution_id ~ '-' ~ status|lower %}
+                <li class="nav-item" role="presentation">
+                    <button class="nav-link" type="button" id="{{ tab_id }}-tab"
+                            data-bs-toggle="tab" data-bs-target="#{{ tab_id }}-panel"
+                            role="tab" aria-controls="{{ tab_id }}-panel" aria-selected="false" tabindex="-1">
+                        {{ label }}
+                        <span class="badge rounded-pill text-bg-light border ms-1">{{ vendors_by_status.get(status, [])|length }}</span>
+                    </button>
+                </li>
+                {% endfor %}
+            </ul>
+            <div class="tab-content">
+                <div class="tab-pane show active" id="{{ execution_id }}-summary" role="tabpanel"
+                     aria-labelledby="{{ execution_id }}-summary-tab" tabindex="0">
+                    <section class="modal-section">
+                        <h3 class="h6 fw-bold mb-3">Operation</h3>
+                        <div class="row g-3">
+                            {{ detail_field('Time (UTC)', first_log ~ ' to ' ~ last_log if first_log != last_log else first_log) }}
+                            {{ detail_field('Trigger', trigger) }}
+                            {{ detail_field('Vendors', execution.vendor_count) }}
+                        </div>
+                    </section>
+                    {% if execution.messages %}
+                    <section class="modal-section">
+                        <h3 class="h6 fw-bold mb-3">Integration result</h3>
+                        {% for log in execution.messages %}
+                        <div class="mb-2">
+                            <span class="vendor-result">{{ log.message }}</span>
+                        </div>
+                        {% endfor %}
+                    </section>
+                    {% endif %}
                 </div>
-            </nav>
-            {% endif %}
-            {% else %}
-            <p class="text-secondary small mb-0">No vendors</p>
-            {% endif %}
-        </div>
-    </template>
+                {% for status, label in tabs %}
+                {% set tab_id = execution_id ~ '-' ~ status|lower %}
+                {% set vendors = vendors_by_status.get(status, []) %}
+                <div class="tab-pane" id="{{ tab_id }}-panel" role="tabpanel"
+                     aria-labelledby="{{ tab_id }}-tab" tabindex="0">
+                    <div class="table-responsive border rounded-3" role="region"
+                         aria-label="{{ label }} vendors" tabindex="0">
+                        <table class="table table-sm align-middle mb-0">
+                            <thead>
+                                <tr>
+                                    <th scope="col">Concur vendor code</th>
+                                    <th scope="col">Maconomy vendor code</th>
+                                    <th scope="col">Status</th>
+                                    <th scope="col">Result</th>
+                                    <th scope="col">Time (UTC)</th>
+                                    <th scope="col">Details</th>
+                                </tr>
+                            </thead>
+                            <tbody id="{{ tab_id }}-vendors" data-record-rows>
+                                {% for log in vendors %}
+                                {% set detail_id = tab_id ~ '-vendor-' ~ loop.index %}
+                                <tr>
+                                    <th scope="row" class="text-break">{{ log.sap_concur_vendor_code or '-' }}</th>
+                                    <td class="text-break">{{ log.maconomy_vendor_code or '-' }}</td>
+                                    <td>{{ outcome_badge(log.status.value, log.status.value | title) }}</td>
+                                    <td class="vendor-result">{{ log.message or 'No result message recorded' }}</td>
+                                    <td class="text-nowrap">{{ utc_time(log.created_on_utc) }}</td>
+                                    <td>
+                                        <button type="button" class="btn btn-sm btn-outline-secondary text-nowrap"
+                                                data-record-template="{{ detail_id }}">View vendor details</button>
+                                        {{ vendor_details(log, trigger, detail_id) }}
+                                    </td>
+                                </tr>
+                                {% else %}
+                                <tr><td colspan="6" class="text-center text-secondary py-4">No vendors with this status.</td></tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+                    {% if vendors|length > vendor_page_size %}
+                    <nav class="d-flex flex-wrap align-items-center justify-content-between gap-2 mt-3"
+                         aria-label="{{ label }} vendors pagination" data-record-page-size="{{ vendor_page_size }}">
+                        <span class="small text-secondary" role="status" data-record-page-range></span>
+                        <div class="d-flex gap-2">
+                            <button type="button" class="btn btn-sm btn-outline-secondary"
+                                    aria-controls="{{ tab_id }}-vendors" data-record-previous>Previous</button>
+                            <button type="button" class="btn btn-sm btn-outline-secondary"
+                                    aria-controls="{{ tab_id }}-vendors" data-record-next>Next</button>
+                        </div>
+                    </nav>
+                    {% endif %}
+                </div>
+                {% endfor %}
+            </div>
+        </template>
     {% endfor %}
-
 </main>
+
+<div class="modal fade execution-details-modal" id="activityDetailModal" tabindex="-1" aria-labelledby="activityDetailModalLabel" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <div>
+                    <div class="page-kicker mb-1">Troubleshooting detail</div>
+                    <h2 class="modal-title fs-5" id="activityDetailModalLabel">SAP Concur vendor sync detail</h2>
+                </div>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body p-3 p-md-4">
+                <div id="vendorExecutionDetails" data-execution-details></div>
+                <div id="vendorRecordDetails" data-record-details role="region" aria-label="Vendor details" tabindex="-1" hidden></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-outline-secondary me-auto" id="vendorBackToVendors" data-back-to-records hidden>Back to vendors</button>
+                <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Close</button>
+            </div>
+        </div>
+    </div>
+</div>
 
 <div class="modal fade" id="sapConcurVendorRetryModal" tabindex="-1"
      aria-labelledby="sapConcurVendorRetryModalLabel" aria-hidden="true">
@@ -273,7 +395,7 @@
 <script src="https://cdn.datatables.net/v/bs5/dt-3.1.2/datatables.min.js"></script>
 <script>
     $(function () {
-        const executionTable = $('#sapConcurVendorExecutionTable').DataTable({
+        $('#sapConcurVendorExecutionTable').DataTable({
             order: [[0, 'desc']], pageLength: 10,
             layout: { topStart: 'pageLength', topEnd: { search: { placeholder: 'Execution type or vendor code' } }, bottomStart: 'info', bottomEnd: 'paging' },
             language: {
@@ -288,22 +410,24 @@
         $('#changeIntegrationStatusButton, #openSapConcurVendorRetryButton').on('click', function () {
             bootstrap.Tooltip.getInstance(this)?.hide();
         });
-        function paginateVendorDetails(details) {
-            const range = details.querySelector('.vendor-page-range');
-            if (!range) return;
 
-            const body = details.querySelector('tbody');
+        function paginateRecordTab(tab) {
+            const pagination = tab.querySelector('[data-record-page-size]');
+            if (!pagination) return;
+
+            const body = tab.querySelector('[data-record-rows]');
             const rows = Array.from(body.rows);
-            const previous = details.querySelector('.vendor-page-previous');
-            const next = details.querySelector('.vendor-page-next');
-            const pageSize = 10;
+            const pageSize = Number(pagination.dataset.recordPageSize);
+            const range = pagination.querySelector('[data-record-page-range]');
+            const previous = pagination.querySelector('[data-record-previous]');
+            const next = pagination.querySelector('[data-record-next]');
             let page = 0;
 
             function renderPage() {
                 const start = page * pageSize;
                 const end = Math.min(start + pageSize, rows.length);
                 body.replaceChildren(...rows.slice(start, end));
-                range.textContent = `Showing ${start + 1}–${end} of ${rows.length} vendors`;
+                range.textContent = `${start + 1}–${end} of ${rows.length}`;
                 previous.disabled = page === 0;
                 next.disabled = end === rows.length;
             }
@@ -321,23 +445,63 @@
             renderPage();
         }
 
-        $('#sapConcurVendorExecutionTable').on('click', '.view-vendor-execution', function () {
-            const row = executionTable.row(this.closest('tr'));
-            if (row.child.isShown()) {
-                row.child.remove();
-                this.setAttribute('aria-expanded', 'false');
-                this.removeAttribute('aria-controls');
-                this.textContent = 'View details';
+        const detailModal = document.getElementById('activityDetailModal');
+        const modalBody = detailModal.querySelector('.modal-body');
+        const executionDetails = detailModal.querySelector('[data-execution-details]');
+        const recordDetails = detailModal.querySelector('[data-record-details]');
+        const backToRecords = detailModal.querySelector('[data-back-to-records]');
+        let recordButton;
+        let recordListScrollTop = 0;
+
+        detailModal.addEventListener('show.bs.modal', (event) => {
+            const template = document.getElementById(event.relatedTarget?.dataset.template);
+            if (!template) {
+                event.preventDefault();
                 return;
             }
-            const template = document.getElementById(this.dataset.detailsTemplate);
-            const details = template.content.firstElementChild.cloneNode(true);
-            paginateVendorDetails(details);
-            row.child(details).show();
-            this.setAttribute('aria-expanded', 'true');
-            this.setAttribute('aria-controls', details.id);
-            this.textContent = 'Hide details';
+            executionDetails.replaceChildren(template.content.cloneNode(true));
+            executionDetails.querySelectorAll('.tab-pane').forEach(paginateRecordTab);
+            bootstrap.Tab.getOrCreateInstance(executionDetails.querySelector('[role="tab"].active'));
+            modalBody.scrollTop = 0;
         });
+        detailModal.addEventListener('shown.bs.modal', () => {
+            executionDetails.querySelector('[role="tab"].active').focus();
+        });
+        executionDetails.addEventListener('click', (event) => {
+            const button = event.target.closest('[data-record-template]');
+            if (!button) return;
+
+            const template = document.getElementById(button.dataset.recordTemplate);
+            recordButton = button;
+            recordListScrollTop = modalBody.scrollTop;
+            recordDetails.replaceChildren(template.content.cloneNode(true));
+            executionDetails.hidden = true;
+            recordDetails.hidden = false;
+            backToRecords.hidden = false;
+            modalBody.scrollTop = 0;
+            recordDetails.focus();
+        });
+        backToRecords.addEventListener('click', () => {
+            executionDetails.hidden = false;
+            recordDetails.hidden = true;
+            recordDetails.replaceChildren();
+            backToRecords.hidden = true;
+            recordButton.focus({ preventScroll: true });
+            modalBody.scrollTop = recordListScrollTop;
+            recordButton = null;
+        });
+        detailModal.addEventListener('hidden.bs.modal', () => {
+            executionDetails.querySelectorAll('[role="tab"]').forEach((tab) => {
+                bootstrap.Tab.getInstance(tab)?.dispose();
+            });
+            executionDetails.hidden = false;
+            executionDetails.replaceChildren();
+            recordDetails.hidden = true;
+            recordDetails.replaceChildren();
+            backToRecords.hidden = true;
+            recordButton = null;
+        });
+
         $('#sapConcurVendorRetryModal').on('shown.bs.modal', function () {
             $('#sapConcurVendorCode').trigger('focus');
         });
