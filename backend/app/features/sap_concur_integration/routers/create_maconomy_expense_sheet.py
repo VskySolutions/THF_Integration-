@@ -123,7 +123,8 @@ async def _sync_expense_reports(session: AsyncSession) -> list[dict[str, Any]]:
             owner_emails.append(owner)
 
     try:
-        employees = await MaconomyService().get_employees_by_emails_from_maconomy(owner_emails)
+        maconomy_service = MaconomyService()
+        employees = await maconomy_service.get_employees_by_emails_from_maconomy(owner_emails)
     except Exception as exc:
         detail = f"Failed to fetch Maconomy employees: {str(exc)}"
         await _save_integration_log(
@@ -148,7 +149,7 @@ async def _sync_expense_reports(session: AsyncSession) -> list[dict[str, Any]]:
     ]
     try:
         maconomy_expense_sheets = (
-            await MaconomyService().get_expense_sheets_by_report_ids(concur_report_ids)
+            await maconomy_service.get_expense_sheets_by_report_ids(concur_report_ids)
             if concur_report_ids
             else []
         )
@@ -273,6 +274,7 @@ async def _sync_expense_reports(session: AsyncSession) -> list[dict[str, Any]]:
                 action_from="SYNCAPI",
                 employee_email=employee_email,
                 employee_number=employee_number,
+                maconomy_service=maconomy_service,
             )
 
             # Consume the workflow's final status/message (FR-11) — the
@@ -314,6 +316,8 @@ async def create_maconomy_expense_sheet(
     action_from: str = "CREATEAPI",
     employee_email: str | None = None,
     employee_number: str | None = None,
+    *,
+    maconomy_service: MaconomyService | None = None,
 ) -> dict[str, Any]:
     """Create Maconomy expense sheet + lines for a SAP Concur report.
 
@@ -333,6 +337,7 @@ async def create_maconomy_expense_sheet(
                 action_from=action_from,
                 employee_email=employee_email,
                 employee_number=employee_number,
+                maconomy_service=maconomy_service,
             )
         except HTTPException:
             # Inner failure paths already wrote their single log row before raising.
@@ -363,6 +368,8 @@ async def _run_create_maconomy_expense_sheet(
     action_from: str = "CREATEAPI",
     employee_email: str | None = None,
     employee_number: str | None = None,
+    *,
+    maconomy_service: MaconomyService | None = None,
 ) -> dict[str, Any]:
     try:
         user_id = await SAPConcurService().get_user_id_by_login_id(owner_login_id=login_id)
@@ -400,8 +407,8 @@ async def _run_create_maconomy_expense_sheet(
         )
 
 
-    # Maconomy Service initiates
-    maconomy_service = MaconomyService()
+    if maconomy_service is None:
+        maconomy_service = MaconomyService()
     mapping_id = None
     is_new_expensesheet = True
     expensesheet_was_reconciled = False

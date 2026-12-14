@@ -37,6 +37,8 @@ class MaconomyService:
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
         self.timeout = 60.0
+        self._entity_codes_by_description: dict[str, set[str]] | None = None
+        self._entity_lookup_error: str | None = None
 
     def extract_job_number_from_client_engagement(self, value: str) -> str:
         """
@@ -239,6 +241,50 @@ class MaconomyService:
     def _api_tasks_url(self) -> str:
         shortname = quote(self.settings.maconomy_shortname, safe="")
         return f"{self.settings.maconomy_url}/maconomy-api/containers/{shortname}/api_tasks"
+
+
+    async def _get_entity_codes_by_description(
+        self,
+        client: httpx.AsyncClient,
+        reconnect_token: str,
+    ) -> dict[str, set[str]]:
+        shortname = quote(self.settings.maconomy_shortname, safe="")
+        url = (
+            f"{self.settings.maconomy_url}"
+            f"/maconomy-api/containers/{shortname}/entities/filter"
+        )
+        try:
+            response = await client.post(
+                url,
+                headers=self._container_headers(reconnect_token),
+                json={
+                    "fields": ["entityname", "description", "blocked"],
+                    "limit": 1000,
+                    "offset": 0,
+                },
+            )
+            response.raise_for_status()
+            records = response.json()["panes"]["filter"]["records"]
+        except httpx.HTTPError as exc:
+            raise MaconomyServiceError(f"Maconomy entity lookup failed: {exc}") from exc
+        except (KeyError, TypeError, ValueError) as exc:
+            raise MaconomyServiceError("Invalid Maconomy entity lookup response") from exc
+
+        if not isinstance(records, list):
+            raise MaconomyServiceError("Invalid Maconomy entity lookup records")
+        entity_codes: dict[str, set[str]] = {}
+        for record in records:
+            if not isinstance(record, dict) or not isinstance(record.get("data"), dict):
+                raise MaconomyServiceError("Invalid Maconomy entity lookup record")
+            data = record["data"]
+            if data.get("blocked") is True:
+                continue
+            description = normalize(data.get("description"))
+            raw_code = data.get("entityname")
+            code = str(raw_code).strip() if raw_code is not None else ""
+            if description and code:
+                entity_codes.setdefault(description, set()).add(code)
+        return entity_codes
 
 
     @staticmethod
@@ -660,12 +706,13 @@ class MaconomyService:
         taskcode` maps (Req#26 FR-1/FR-2). A retrieval failure records
         every pre-resolved line as failed and RETURNS — it never raises,
         because the expense sheet already exists (unchanged behavior).
+        Load active entities once per sync execution when a line needs them.
 
         Phase C — per-line resolution: task code resolved via
         resolve_task_code against the custom11 shortCode (matched to
         api_tasks `taskname`; skip
         reasons verbatim per Req#26 FR-3/FR-4, fault tolerance FR-6),
-        then the unchanged existing Maconomy line-create sequence.
+        then match the department to an entity description before line creation.
         One failed/skipped line never terminates the report.
 
         Shared Maconomy session setup (client + reconnect token) is a
@@ -755,6 +802,9 @@ class MaconomyService:
                         ):
                             continue
 
+                        if entry_id == "custom2" and not normalize(entry_value):
+                            continue
+
                         list_item = (
                             await sap_concur_service.get_list_items_by_id(
                                 report_id=report_id or "",
@@ -763,6 +813,12 @@ class MaconomyService:
                                 item_id=entry_value,
                             )
                         )
+
+                        if entry_id == "custom2":
+                            custom_data_values["department"] = (list_item or {}).get(
+                                "value", ""
+                            )
+                            continue
 
                         if list_item is None:
                             skip_reason = (
@@ -775,11 +831,6 @@ class MaconomyService:
                         if entry_id == "custom1":
                             # Location
                             custom_data_values["location"] = (
-                                list_item.get("value", "")
-                            )
-                        elif entry_id == "custom2":
-                            # Department
-                            custom_data_values["department"] = (
                                 list_item.get("value", "")
                             )
                         elif entry_id == "custom5":
@@ -823,6 +874,9 @@ class MaconomyService:
                         "expense_id": str(expense_id),
                         "detailed_expense": detailed_expense,
                         "custom_data_values": custom_data_values,
+                        "department_key": normalize(
+                            custom_data_values.get("department")
+                        ),
                         "expense_type": expense_type,
                         "job_number": job_number,
                     }
@@ -914,6 +968,21 @@ class MaconomyService:
                             "failure_count": len(failed),
                         }
 
+                if (
+                    self._entity_codes_by_description is None
+                    and self._entity_lookup_error is None
+                    and any(entry["department_key"] for entry in resolved_lines)
+                ):
+                    try:
+                        self._entity_codes_by_description = (
+                            await self._get_entity_codes_by_description(
+                                client, reconnect_token
+                            )
+                        )
+                    except MaconomyServiceError as exc:
+                        self._entity_lookup_error = str(exc)
+                entity_codes_by_description = self._entity_codes_by_description or {}
+
                 # --- Phase C: resolve task code (custom11 code keyed,
                 #     Req#26 FR-1) + create lines ---
                 for entry in resolved_lines:
@@ -934,8 +1003,22 @@ class MaconomyService:
                             _record_skip(expense_id, skip_reason)
                             continue
 
+                        entity_name = None
+                        department_key = entry["department_key"]
+                        if department_key:
+                            if self._entity_lookup_error is not None:
+                                raise MaconomyServiceError(self._entity_lookup_error)
+                            matching_codes = entity_codes_by_description.get(
+                                department_key, ()
+                            )
+                            if len(matching_codes) > 1:
+                                department = entry["custom_data_values"]["department"]
+                                raise MaconomyServiceError(
+                                    f"Multiple active Maconomy entities match department {department!r}"
+                                )
+                            entity_name = next(iter(matching_codes), None)
 
-                        # 3) Map THIS line with DYNAMIC jobnumber/taskcode
+                        # 3) Map this line with its resolved job, task, and entity.
                         expense_line_data = map_concur_expense_to_maconomy_expense(
                             entry["detailed_expense"],
                             expense_sheet_number=expense_sheet_number,
@@ -943,6 +1026,7 @@ class MaconomyService:
                             custom_data_values=entry["custom_data_values"],
                             job_number=entry["job_number"],
                             task_code=task_code,
+                            entity_name=entity_name,
                         )
 
                         # 4) Create the line in Maconomy — exact existing

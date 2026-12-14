@@ -708,6 +708,9 @@ class SAPConcurService:
                 "Invalid Concur list item response"
             )
 
+        if not items:
+            return None
+
         item = items[0]
         code = item["code"]
         short_code = item["shortCode"]

@@ -114,13 +114,17 @@ async def retry_expense_report_sync(
         except Exception as exc:
             discovery_error = truncate_error(exc) or type(exc).__name__
         else:
+            maconomy_service = MaconomyService()
             for candidate in candidates:
                 report_id = str(candidate["ID"]).strip()
                 owner_login_id = str(candidate.get("OwnerLoginID") or "").strip()
                 with integration_log_service.capture_report_warnings():
                     try:
                         outcome = await _run_retry_expense_report_sync(
-                            session, report_id_norm=report_id, owner_login_id=owner_login_id
+                            session,
+                            report_id_norm=report_id,
+                            owner_login_id=owner_login_id,
+                            maconomy_service=maconomy_service,
                         )
                     except Exception as exc:
                         await integration_log_service.rollback_failed_write(session)
@@ -213,7 +217,11 @@ async def _fail_report(
 
 
 async def _run_retry_expense_report_sync(
-    session: AsyncSession, *, report_id_norm: str, owner_login_id: str
+    session: AsyncSession,
+    *,
+    report_id_norm: str,
+    owner_login_id: str,
+    maconomy_service: MaconomyService,
 ) -> dict[str, Any]:
     # --- Shared workflow locals (WO[#16.2] 4.4) ---
     abort_reason: str | None = None
@@ -235,7 +243,7 @@ async def _run_retry_expense_report_sync(
 
     # ============ Stage 2 — Maconomy sheet state (FR-6/FR-7) ============
     try:
-        sheets = await MaconomyService().get_expense_sheets_by_report_ids(
+        sheets = await maconomy_service.get_expense_sheets_by_report_ids(
             [report_id_norm]
         )
     except Exception as exc:
@@ -336,7 +344,7 @@ async def _run_retry_expense_report_sync(
             )
 
         try:
-            employees = await MaconomyService().get_employees_by_emails_from_maconomy(
+            employees = await maconomy_service.get_employees_by_emails_from_maconomy(
                 [owner_login_id]
             )
         except Exception as exc:
@@ -392,7 +400,7 @@ async def _run_retry_expense_report_sync(
 
         # NFR-4 pre-create re-check: never race past a concurrently created sheet.
         try:
-            recheck_sheets = await MaconomyService().get_expense_sheets_by_report_ids(
+            recheck_sheets = await maconomy_service.get_expense_sheets_by_report_ids(
                 [report_id_norm]
             )
         except Exception as exc:
@@ -471,7 +479,7 @@ async def _run_retry_expense_report_sync(
         else:
             # Create the Maconomy expense sheet (FR-9; single create call — FR-10).
             try:
-                maconomy_result = await MaconomyService().create_expense_sheet(
+                maconomy_result = await maconomy_service.create_expense_sheet(
                     report_detail, employee_number=employee_number
                 )
             except MaconomyServiceError as exc:
@@ -537,7 +545,7 @@ async def _run_retry_expense_report_sync(
         if abort_reason is None:
             try:
                 existing_line_rows = (
-                    await MaconomyService().get_expense_sheet_lines_by_expensesheetnumber(
+                    await maconomy_service.get_expense_sheet_lines_by_expensesheetnumber(
                         sheet_no
                     )
                 )
@@ -580,7 +588,7 @@ async def _run_retry_expense_report_sync(
             else:
                 # FR-15: create ONLY the missing lines (duplicate prevention).
                 try:
-                    line_results = await MaconomyService().create_expense_line_items(
+                    line_results = await maconomy_service.create_expense_line_items(
                         expense_sheet_number=sheet_no,
                         expense_data=missing_expenses,
                         employee_number=employee_number,
@@ -650,7 +658,7 @@ async def _run_retry_expense_report_sync(
         )
     else:
         try:
-            submission = await MaconomyService().submit_expense_sheet(sheet_no)
+            submission = await maconomy_service.submit_expense_sheet(sheet_no)
         except MaconomyServiceError as exc:
             submission.update(
                 {"submitted": False, "status": "FAILED", "message": str(exc)}
@@ -697,7 +705,7 @@ async def _run_retry_expense_report_sync(
         )
     else:
         try:
-            approval = await MaconomyService().approve_expense_sheet(sheet_no)
+            approval = await maconomy_service.approve_expense_sheet(sheet_no)
         except MaconomyServiceError as exc:
             approval.update(
                 {"approved": False, "status": "FAILED", "message": str(exc)}

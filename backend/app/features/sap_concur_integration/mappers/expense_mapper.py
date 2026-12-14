@@ -1,14 +1,5 @@
 from typing import Any
 
-# Department code mapping: SAP Concur department name -> Maconomy code
-DEPARTMENT_CODE_MAPPING = {
-    "Assurance": "1",
-    "Tax": "2",
-    "Admin": "3",
-    "GCS": "4",
-    "CAS": "5",
-}
-
 LOCATION_CODE_MAPPING = {
     "Dade City": "DDC",
     "Lakeland": "LKL",
@@ -17,7 +8,6 @@ LOCATION_CODE_MAPPING = {
     "Tampa": "TPA"
 }
 
-DEFAULT_DEPARTMENT_CODE = "-"
 DEFAULT_LOCATION_CODE = "-"
 DEFAULT_EXPENSE_TYPE_CODE = "-"
 
@@ -37,21 +27,6 @@ def get_location_code(department_name: str) -> str:
     return LOCATION_CODE_MAPPING.get(department_name, DEFAULT_LOCATION_CODE)
 
 
-def get_department_code(location_name: str) -> str:
-    """
-    Convert SAP Concur department name to Maconomy department code.
-    
-    Args:
-        department_name: SAP Concur department name (e.g., "Admin", "Assurance")
-        
-    Returns:
-        Maconomy department code (e.g., "ADM", "AUD") or default code "-" if not found
-    """
-    if not location_name:
-        return DEFAULT_LOCATION_CODE
-    return DEPARTMENT_CODE_MAPPING.get(location_name, DEFAULT_LOCATION_CODE)
-
-
 def map_concur_expense_to_maconomy_expense(
     expense_data: dict[str, Any],
     expense_sheet_number: str | None = None,
@@ -59,6 +34,8 @@ def map_concur_expense_to_maconomy_expense(
     custom_data_values: dict[str, Any] | None = None,
     job_number: str | None = None,
     task_code: str | None = None,
+    *,
+    entity_name: str | None = None,
 ) -> dict[str, Any]:
     expense_id = expense_data.get("expenseId")
     transaction_date = expense_data.get("transactionDate")
@@ -70,7 +47,6 @@ def map_concur_expense_to_maconomy_expense(
 
     # Extract custom data values with fallback to existing logic
     custom_location = custom_data_values.get("location", "") if custom_data_values else ""
-    custom_department = custom_data_values.get("department", "") if custom_data_values else ""
 
     if not expense_id:
         raise ValueError("SAP Concur expense_id are required")
@@ -84,7 +60,7 @@ def map_concur_expense_to_maconomy_expense(
         "text": str(business_purpose),
         "specification4name": get_location_code(custom_location),
         "entrydate": str(transaction_date),
-        "entityname": get_department_code(custom_department),
+        "entityname": entity_name or "-",
         "currency": str(currency),
         "unitpricecurrency": float(amount)* 100 if amount is not None else 0.0,
         "numberof": float(exchangerate) if exchangerate is not None else 1.0,
