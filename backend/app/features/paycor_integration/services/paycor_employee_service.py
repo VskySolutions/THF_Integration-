@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from typing import Any
 from urllib.parse import urljoin
 
@@ -31,57 +31,6 @@ class PaycorService:
         self.timeout = 60.0
         self.max_pages = 1000
 
-    async def get_recent_hires(
-        self,
-    ) -> list[dict[str, Any]]:
-        """Return active Paycor employees hired today or yesterday."""
-
-        (
-            employees,
-            departments,
-            person_details_by_id,
-            annual_hours_by_employee_id,
-        ) = (
-            await self._retrieve_employee_data()
-        )
-
-        today = datetime.now(timezone.utc).date()
-        yesterday = today - timedelta(days=1)
-
-        recent_employees: list[dict[str, Any]] = []
-
-        for employee in employees:
-            employment_date_data = employee.get(
-                "employmentDateData"
-            )
-
-            if not isinstance(
-                employment_date_data,
-                dict,
-            ):
-                continue
-
-            hire_date = self._normalize_date(
-                employment_date_data.get("hireDate")
-            )
-
-            if hire_date in {
-                today,
-                yesterday,
-            }:
-                recent_employees.append(employee)
-
-        return await self._map_employee_records(
-                employees=recent_employees,
-                departments=departments,
-                person_details_by_id=(
-                    person_details_by_id
-                ),
-                annual_hours_by_employee_id=(
-                    annual_hours_by_employee_id
-                ),
-        )
-        
     async def get_employee_by_number(
         self,
         paycor_employee_number: str,

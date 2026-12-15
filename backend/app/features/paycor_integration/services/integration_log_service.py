@@ -2,7 +2,6 @@
 
 import uuid
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -45,33 +44,3 @@ async def create_log(
     await session.refresh(integration_log)
 
     return integration_log
-
-
-async def list_logs(
-    session: AsyncSession,
-    *,
-    offset: int,
-    limit: int,
-) -> list[PaycorIntegrationLog]:
-    statement = (
-        select(PaycorIntegrationLog)
-        .order_by(
-            PaycorIntegrationLog.created_on_utc.desc()
-        )
-        .offset(offset)
-        .limit(limit)
-    )
-
-    result = await session.scalars(statement)
-
-    return list(result)
-
-
-async def get_log(
-    session: AsyncSession,
-    log_id: uuid.UUID,
-) -> PaycorIntegrationLog | None:
-    return await session.get(
-        PaycorIntegrationLog,
-        log_id,
-    )

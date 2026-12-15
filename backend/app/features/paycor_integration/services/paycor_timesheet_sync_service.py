@@ -13,7 +13,6 @@ from app.features.paycor_integration.constants import (
     TimesheetSubmissionStatus,
 )
 from app.features.paycor_integration.mappers.timesheet_mapper import (
-    PayPeriodGroupKey,
     assign_employee_paygroups,
     assign_pay_periods,
     group_timesheets_by_pay_period,
@@ -43,9 +42,6 @@ from app.features.paycor_integration.services.timesheet_calculation_service impo
 )
 
 
-TEMPORARY_EARNING_CODE_FALLBACKS: dict[str, str] = {}
-
-
 class PaycorTimesheetSyncServiceError(ValueError):
     """Raised when a grouped synchronization cannot be built."""
 
@@ -60,6 +56,30 @@ class TimesheetReconciliationRequiredError(
     PaycorTimesheetSyncServiceError
 ):
     """Raised when an uncertain batch must be reviewed."""
+
+
+def filter_available_earnings(
+    entries: list[dict[str, Any]],
+    earning_codes: dict[str, str],
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Keep earnings available in Paycor and report skipped codes."""
+
+    valid_entries: list[dict[str, Any]] = []
+    skipped_codes: set[str] = set()
+
+    for entry in entries:
+        requested_code = str(
+            entry.get("earningCode") or ""
+        ).strip().upper()
+
+        if not requested_code:
+            skipped_codes.add("<missing>")
+        elif requested_code in earning_codes:
+            valid_entries.append(entry)
+        else:
+            skipped_codes.add(requested_code)
+
+    return valid_entries, skipped_codes
 
 
 class PaycorTimesheetSyncService:
@@ -79,10 +99,6 @@ class PaycorTimesheetSyncService:
         *,
         start_date: date,
         end_date: date,
-        process_ids_by_group: dict[
-            PayPeriodGroupKey,
-            str,
-        ] | None = None,
     ) -> dict[str, Any]:
         """Build validated payloads grouped by Paycor pay period."""
 
@@ -163,8 +179,7 @@ class PaycorTimesheetSyncService:
         (
             calculated_entries,
             skipped_earnings,
-            temporary_mappings,
-        ) = self._filter_available_earnings(
+        ) = filter_available_earnings(
             calculated_entries,
             earning_codes,
         )
@@ -174,15 +189,7 @@ class PaycorTimesheetSyncService:
             "skippedEarnings": sorted(
                 skipped_earnings
             ),
-            "temporaryMappings": [
-                {
-                    "source": source,
-                    "target": target,
-                }
-                for source, target in sorted(
-                    temporary_mappings
-                )
-            ],
+            "temporaryMappings": [],
             "excludedSalaryExemptEmployees": sorted(
                 excluded_salary_exempt_employees
             ),
@@ -285,15 +292,7 @@ class PaycorTimesheetSyncService:
                 pay_period_end,
             ) = group_key
 
-            process_id = str(
-                (
-                    process_ids_by_group
-                    or {}
-                ).get(
-                    group_key,
-                    uuid4(),
-                )
-            ).strip()
+            process_id = str(uuid4())
 
             if not process_id:
                 raise PaycorTimesheetSyncServiceError(
@@ -366,35 +365,6 @@ class PaycorTimesheetSyncService:
         end_date: date,
     ) -> dict[str, Any]:
         """Submit changed groups for one source range."""
-
-        grouped_payloads = await (
-            self.build_grouped_payloads(
-                start_date=start_date,
-                end_date=end_date,
-            )
-        )
-
-        prepared_batches = await (
-            self._prepare_batches(
-                session,
-                grouped_payloads=grouped_payloads,
-            )
-        )
-
-        return await self._submit_prepared_batches(
-            session,
-            grouped_payloads=grouped_payloads,
-            prepared_batches=prepared_batches,
-        )
-
-    async def retry_groups(
-        self,
-        session: AsyncSession,
-        *,
-        start_date: date,
-        end_date: date,
-    ) -> dict[str, Any]:
-        """Retry changed groups with their persisted process IDs."""
 
         grouped_payloads = await (
             self.build_grouped_payloads(
@@ -736,73 +706,6 @@ class PaycorTimesheetSyncService:
             second_payload,
             sort_keys=True,
             separators=(",", ":"),
-        )
-
-    @staticmethod
-    def _filter_available_earnings(
-        entries: list[dict[str, Any]],
-        earning_codes: dict[str, str],
-    ) -> tuple[
-        list[dict[str, Any]],
-        set[str],
-        set[tuple[str, str]],
-    ]:
-        """Validate earnings and apply temporary fallbacks."""
-
-        valid_entries: list[dict[str, Any]] = []
-        skipped_codes: set[str] = set()
-        temporary_mappings: set[
-            tuple[str, str]
-        ] = set()
-
-        for entry in entries:
-            requested_code = str(
-                entry.get("earningCode")
-                or ""
-            ).strip().upper()
-
-            if not requested_code:
-                skipped_codes.add("<missing>")
-                continue
-
-            if requested_code in earning_codes:
-                valid_entries.append(entry)
-                continue
-
-            fallback_code = (
-                TEMPORARY_EARNING_CODE_FALLBACKS.get(
-                    requested_code
-                )
-            )
-
-            if (
-                fallback_code is None
-                or fallback_code
-                not in earning_codes
-            ):
-                skipped_codes.add(requested_code)
-                continue
-
-            mapped_code = earning_codes[
-                fallback_code
-            ]
-            valid_entries.append(
-                {
-                    **entry,
-                    "earningCode": mapped_code,
-                }
-            )
-            temporary_mappings.add(
-                (
-                    requested_code,
-                    mapped_code,
-                )
-            )
-
-        return (
-            valid_entries,
-            skipped_codes,
-            temporary_mappings,
         )
 
     @staticmethod
