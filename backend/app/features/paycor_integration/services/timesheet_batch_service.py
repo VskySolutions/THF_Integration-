@@ -88,33 +88,6 @@ async def get_or_create_batch(
     return batch, True
 
 
-async def list_batches_for_source_range(
-    session: AsyncSession,
-    *,
-    legal_entity_id: int,
-    source_start_date: date,
-    source_end_date: date,
-) -> list[PaycorTimesheetBatch]:
-    statement = (
-        select(PaycorTimesheetBatch)
-        .where(
-            PaycorTimesheetBatch.paycor_legal_entity_id
-            == legal_entity_id,
-            PaycorTimesheetBatch.source_start_date
-            == source_start_date,
-            PaycorTimesheetBatch.source_end_date
-            == source_end_date,
-        )
-        .order_by(
-            PaycorTimesheetBatch.pay_group_id,
-            PaycorTimesheetBatch.pay_period_start,
-        )
-    )
-
-    result = await session.scalars(statement)
-    return list(result.all())
-
-
 async def mark_batch_accepted(
     session: AsyncSession,
     batch: PaycorTimesheetBatch,

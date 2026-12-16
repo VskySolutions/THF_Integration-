@@ -6,7 +6,6 @@ from collections.abc import AsyncIterator
 from datetime import (
     date,
     datetime,
-    timedelta,
 )
 from typing import Annotated, Any
 from uuid import UUID, uuid4
@@ -45,6 +44,7 @@ from app.features.paycor_integration.services.paycor_timesheet_sync_service impo
     NoTransferredTimesheetsError,
     PaycorTimesheetSyncService,
     TimesheetReconciliationRequiredError,
+    filter_available_earnings,
 )
 from app.features.paycor_integration.services.timesheet_integration_log_service import (
     TimesheetSubmissionBlockedError,
@@ -62,10 +62,6 @@ from app.features.paycor_integration.services.timesheet_schedule_service import 
 
 
 LOGGER = logging.getLogger(__name__)
-
-
-TEMPORARY_EARNING_CODE_FALLBACKS: dict[str, str] = {}
-
 
 router = APIRouter(
     prefix="/paycor/timesheets",
@@ -152,82 +148,11 @@ def _validate_complete_week_date_range(
         )
 
 
-def _filter_available_earnings(
-    entries: list[dict[str, Any]],
-    earning_codes: dict[str, str],
-) -> tuple[
-    list[dict[str, Any]],
-    set[str],
-    set[tuple[str, str]],
-]:
-    """Remove unavailable earnings and apply sandbox fallbacks."""
-
-    valid_entries: list[dict[str, Any]] = []
-    skipped_codes: set[str] = set()
-    temporary_mappings: set[
-        tuple[str, str]
-    ] = set()
-
-    for entry in entries:
-        requested_code = str(
-            entry.get("earningCode") or ""
-        ).strip().upper()
-
-        if not requested_code:
-            skipped_codes.add("<missing>")
-            continue
-
-        if requested_code in earning_codes:
-            valid_entries.append(entry)
-            continue
-
-        fallback_code = (
-            TEMPORARY_EARNING_CODE_FALLBACKS.get(
-                requested_code
-            )
-        )
-
-        if (
-            fallback_code is None
-            or fallback_code
-            not in earning_codes
-        ):
-            skipped_codes.add(requested_code)
-            continue
-
-        mapped_code = earning_codes[
-            fallback_code
-        ]
-
-        valid_entries.append(
-            {
-                **entry,
-                "earningCode": mapped_code,
-            }
-        )
-
-        temporary_mappings.add(
-            (
-                requested_code,
-                mapped_code,
-            )
-        )
-
-    return (
-        valid_entries,
-        skipped_codes,
-        temporary_mappings,
-    )
-
-
 def _set_warning_header(
     *,
     response: Response,
     skipped_tasks: list[str],
     skipped_earnings: set[str],
-    temporary_mappings: set[
-        tuple[str, str]
-    ],
     excluded_salary_exempt_employees: set[str] | None = None,
     skipped_employees: set[str] | None = None,
 ) -> None:
@@ -252,18 +177,6 @@ def _set_warning_header(
         warnings.append(
             "Unavailable Paycor earnings "
             f"skipped: {earnings}"
-        )
-
-    if temporary_mappings:
-        mappings = ", ".join(
-            f"{source}->{target}"
-            for source, target
-            in sorted(temporary_mappings)
-        )
-
-        warnings.append(
-            "Temporary earning mappings "
-            f"applied: {mappings}"
         )
 
     if excluded_salary_exempt_employees:
@@ -301,17 +214,6 @@ def _set_grouped_warning_header(
 ) -> None:
     """Expose grouped synchronization warnings consistently."""
 
-    temporary_mappings = {
-        (
-            str(mapping.get("source") or ""),
-            str(mapping.get("target") or ""),
-        )
-        for mapping in warnings.get(
-            "temporaryMappings",
-            [],
-        )
-        if isinstance(mapping, dict)
-    }
     skipped_employees = {
         str(employee.get("employeeNumber") or "").strip()
         for employee in warnings.get(
@@ -337,9 +239,6 @@ def _set_grouped_warning_header(
                 [],
             )
         ),
-        temporary_mappings=(
-            temporary_mappings
-        ),
         excluded_salary_exempt_employees=set(
             warnings.get(
                 "excludedSalaryExemptEmployees",
@@ -353,6 +252,7 @@ def _set_grouped_warning_header(
 @router.get(
     "/transferred-for-posting",
     response_model=dict[str, Any],
+    include_in_schema=False,
 )
 async def get_transferred_timesheet_lines(
     maconomy_service: MaconomyServiceDependency,
@@ -398,6 +298,7 @@ async def get_transferred_timesheet_lines(
 @router.get(
     "/paygrid-payload",
     response_model=dict[str, Any],
+    include_in_schema=False,
 )
 async def get_paygrid_payload(
     response: Response,
@@ -503,8 +404,7 @@ async def get_paygrid_payload(
         (
             calculated_entries,
             skipped_earnings,
-            temporary_mappings,
-        ) = _filter_available_earnings(
+        ) = filter_available_earnings(
             calculated_entries,
             earning_codes,
         )
@@ -569,9 +469,6 @@ async def get_paygrid_payload(
             skipped_earnings=(
                 skipped_earnings
             ),
-            temporary_mappings=(
-                temporary_mappings
-            ),
             excluded_salary_exempt_employees=(
                 excluded_salary_exempt_employees
             ),
@@ -613,139 +510,6 @@ async def get_paygrid_payload(
             ),
             detail=str(exc),
         ) from exc
-
-
-@router.post(
-    "/paygrid",
-    response_model=dict[str, Any],
-)
-async def submit_paycor_paygrid(
-    response: Response,
-    maconomy_service: MaconomyServiceDependency,
-    start_date: date = Query(...),
-    end_date: date = Query(...),
-) -> dict[str, Any]:
-    """Build and submit approved payroll hours to Paycor."""
-
-    payload = await get_paygrid_payload(
-        response=response,
-        maconomy_service=maconomy_service,
-        start_date=start_date,
-        end_date=end_date,
-    )
-
-    if not payload.get("importEmployees"):
-        return {
-            "status": "SKIPPED",
-            "message": (
-                "No timesheet hours require submission to Paycor"
-            ),
-        }
-
-    try:
-        return await (
-            PaycorTimesheetService()
-            .submit_payroll_hours(
-                payload,
-                submission_mode="append",
-            )
-        )
-
-    except PaycorTimesheetServiceError as exc:
-        LOGGER.exception(
-            "Paycor Paygrid submission failed: %s",
-            exc,
-        )
-
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=str(exc),
-        ) from exc
-
-
-@router.post(
-    "/sync/weekly",
-    response_model=dict[str, Any],
-)
-async def sync_previous_week_to_paycor(
-    response: Response,
-    maconomy_service: MaconomyServiceDependency,
-    session: DatabaseSession,
-) -> dict[str, Any]:
-    """Build and append the previous Eastern-time week."""
-
-    local_today = datetime.now(
-        ZoneInfo("America/New_York")
-    ).date()
-    current_monday = (
-        local_today
-        - timedelta(
-            days=local_today.weekday()
-        )
-    )
-    start_date = (
-        current_monday
-        - timedelta(days=7)
-    )
-    end_date = (
-        current_monday
-        - timedelta(days=1)
-    )
-
-    sync_service = PaycorTimesheetSyncService(
-        maconomy_service=maconomy_service,
-        paycor_service=PaycorTimesheetService(),
-    )
-
-    try:
-        result = await (
-            sync_service.submit_new_groups(
-                session,
-                start_date=start_date,
-                end_date=end_date,
-            )
-        )
-
-    except NoTransferredTimesheetsError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(exc),
-        ) from exc
-    except (
-        TimesheetReconciliationRequiredError,
-        TimesheetSubmissionBlockedError,
-    ) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=str(exc),
-        ) from exc
-    except (
-        MaconomyTimesheetServiceError,
-        PaycorTimesheetServiceError,
-    ) as exc:
-        LOGGER.exception(
-            "Weekly Paycor timesheet synchronization "
-            "failed: %s",
-            exc,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=str(exc),
-        ) from exc
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=(
-                status.HTTP_422_UNPROCESSABLE_ENTITY
-            ),
-            detail=str(exc),
-        ) from exc
-
-    _set_grouped_warning_header(
-        response=response,
-        warnings=result["warnings"],
-    )
-
-    return result
 
 
 @router.post(
@@ -902,7 +666,7 @@ async def retry_paygrid_by_date_range(
 
     try:
         result = await (
-            sync_service.retry_groups(
+            sync_service.submit_new_groups(
                 session,
                 start_date=start_date,
                 end_date=end_date,

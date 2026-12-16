@@ -1720,7 +1720,6 @@ class PaycorEmployeeSyncService:
             )
 
         try:
-            print("In create employee vendor")
             created_vendor = (
                 await self.vendor_service.create_employee_vendor(
                     employee_number=maconomy_employee_number,
@@ -1766,19 +1765,6 @@ class PaycorEmployeeSyncService:
                 f"Employee vendor {vendor_number} created"
             )
 
-        working_time_error = employee_to_create.get(
-            "workingTimeMappingError"
-        )
-
-        if (
-            isinstance(working_time_error, str)
-            and working_time_error.strip()
-        ):
-            message_notes.append(
-                "fixed working time was omitted: "
-                f"{working_time_error.strip()}"
-            )
-
         # Specification 5 creation. Runs only for freshly created
         # employees; a failure must never fail the already-created employee record.
         emp_lastname = str(created_employee.get("lastname") or "").strip()
@@ -1790,7 +1776,6 @@ class PaycorEmployeeSyncService:
             spec5_description = vendor_employee_name
 
         try:
-            print("In create specification 5")
             created_spec5 = (
                 await self.spec5_service.create_specification5(
                     employee_number=maconomy_employee_number,
@@ -1842,7 +1827,6 @@ class PaycorEmployeeSyncService:
         purpose_description = spec5_description
 
         try:
-            print("In create purpose")
             created_purpose = (
                 await self.purpose_service.create_purpose(
                     employee_number=maconomy_employee_number,
