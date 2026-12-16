@@ -42,7 +42,7 @@ DatabaseSession = Annotated[
 
 
 @router.get(
-    "/employees/{paycor_employee_number}/payload",
+    "/employees/{paycor_employee_number}/payload", include_in_schema=False,
     response_model=dict[str, Any],
 )
 async def get_user_payload(
