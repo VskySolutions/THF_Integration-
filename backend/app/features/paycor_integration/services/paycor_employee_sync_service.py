@@ -2434,21 +2434,6 @@ class PaycorEmployeeSyncService:
                 employee,
             )
 
-            await self._write_log(
-                session,
-                mapping_id=mapping_id,
-                paycor_employee_id=(
-                    paycor_employee_id
-                ),
-                paycor_employee_number=(
-                    paycor_employee_number
-                ),
-                legal_entity_id=legal_entity_id,
-                status=IntegrationStatus.SUCCESS,
-                action=IntegrationAction.UPDATE,
-                message=message,
-            )
-
             return self._result(
                 paycor_employee_id,
                 paycor_employee_number,

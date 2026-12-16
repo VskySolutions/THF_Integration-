@@ -511,10 +511,9 @@ class MaconomyEmployeeService:
                     field_name: desired_value
                     for field_name, desired_value
                     in desired_data.items()
-                    if self._values_differ(
-                        current_employee.get(
-                            field_name
-                        ),
+                    if self._update_field_values_differ(
+                        field_name,
+                        current_employee.get(field_name),
                         desired_value,
                     )
                 }
@@ -1917,6 +1916,27 @@ class MaconomyEmployeeService:
             f"{field_name}: {value!r}"
         )
         
+    @staticmethod
+    def _update_field_values_differ(
+        field_name: str,
+        current_value: Any,
+        desired_value: Any,
+    ) -> bool:
+        if (
+            field_name == "country"
+            and isinstance(current_value, str)
+            and isinstance(desired_value, str)
+        ):
+            return (
+                current_value.strip().casefold()
+                != desired_value.strip().casefold()
+            )
+
+        return MaconomyEmployeeService._values_differ(
+            current_value,
+            desired_value,
+        )
+
     @staticmethod
     def _values_differ(
         current_value: Any,
