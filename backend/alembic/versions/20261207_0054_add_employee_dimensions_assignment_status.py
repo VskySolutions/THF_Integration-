@@ -8,7 +8,7 @@ from alembic import op
 
 
 revision: str = "20261207_0054"
-down_revision: str | None = "20261202_00053"
+down_revision: str | None = "20261202_0054"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
