@@ -26,6 +26,7 @@ class ProcessingStage(str, Enum):
     LINE_CREATION = "LINE_CREATION"
     SUBMISSION = "SUBMISSION"
     APPROVAL = "APPROVAL"
+    POSTING = "POSTING"
     COMPLETED = "COMPLETED"
 
 

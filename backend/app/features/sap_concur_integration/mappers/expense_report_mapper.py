@@ -9,7 +9,6 @@ def map_concur_expense_report_to_maconomy_expensesheet(
     report_name = expense_sheet_data.get("name")
     report_id = expense_sheet_data.get("reportId")
     business_purpose = expense_sheet_data.get("businessPurpose")
-    approval_status = expense_sheet_data.get("approvalStatus")
 
     if not report_id or not report_name:
         raise ValueError("SAP Concur reportId and reportname are required")

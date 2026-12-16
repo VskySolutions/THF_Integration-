@@ -17,6 +17,7 @@ from app.features.sap_concur_invoice_integration_v2.models import (
 async def create_log(
     session: AsyncSession,
     *,
+    request_id: uuid.UUID,
     mapping_id: uuid.UUID | None,
     invoice_id: str,
     status: IntegrationStatus,
@@ -28,6 +29,7 @@ async def create_log(
     settings = get_settings()
     session.add(
         SAPConcurInvoiceIntegrationLogV2(
+            request_id=request_id,
             sap_concur_invoice_mapping_id=mapping_id,
             instance=settings.maconomy_shortname,
             base_url=settings.maconomy_url,

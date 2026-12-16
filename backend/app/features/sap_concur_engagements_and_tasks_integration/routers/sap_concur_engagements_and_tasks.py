@@ -21,7 +21,7 @@ import uuid
 from typing import Annotated, Any
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -90,6 +90,7 @@ class SyncEngagementsAndTasksRequest(BaseModel):
 async def _safe_create_log(
     session: AsyncSession,
     *,
+    request_id: uuid.UUID,
     mapping_id: uuid.UUID | None,
     maconomy_jobnumber: str,
     maconomy_tasknumber: str,
@@ -100,6 +101,7 @@ async def _safe_create_log(
     try:
         await integration_log_service.create_log(
             session,
+            request_id=request_id,
             mapping_id=mapping_id,
             maconomy_jobnumber=maconomy_jobnumber,
             maconomy_tasknumber=maconomy_tasknumber,
@@ -107,9 +109,9 @@ async def _safe_create_log(
             action=EngagementTaskIntegrationAction.CREATE,
             message=message,
         )
-    except Exception as exc:
+    except Exception:
         # Safe logging (invoice/expense pattern): never mask the outcome.
-        print(f"[engagement-task-log] failed to persist integration log: {exc}")
+        pass
 
 
 async def _safe_create_mapping(
@@ -126,11 +128,7 @@ async def _safe_create_mapping(
             maconomy_tasknumber=maconomy_tasknumber,
         )
         return mapping.id
-    except Exception as exc:
-        print(
-            f"[engagement-task-log] failed to persist mapping for "
-            f"{maconomy_jobnumber}/{maconomy_tasknumber!r}: {exc}"
-        )
+    except Exception:
         return None
 
 
@@ -151,10 +149,14 @@ def _failure_reason(error: dict[str, Any]) -> str:
     response_model=dict[str, Any],
 )
 async def sync_engagements_and_tasks(
+    request: Request,
     session: DatabaseSession,
     payload: SyncEngagementsAndTasksRequest = SyncEngagementsAndTasksRequest(),
 ) -> dict[str, Any]:
     """Retrieve Maconomy engagements/tasks, sync the new ones, write DB."""
+    request_id = uuid.uuid4()
+    request.state.request_id = request_id
+
     # --- Step 1: Maconomy fetch (unchanged). ---
     async with httpx.AsyncClient(timeout=60.0) as client:
         service = MaconomyService(client)
@@ -179,9 +181,18 @@ async def sync_engagements_and_tasks(
                 else []
             )
         except MaconomyServiceError as exc:
+            await _safe_create_log(
+                session,
+                request_id=request_id,
+                mapping_id=None,
+                maconomy_jobnumber=integration_log_service.RUN_LEVEL_CODE,
+                maconomy_tasknumber=integration_log_service.RUN_LEVEL_CODE,
+                status_value=EngagementTaskIntegrationStatus.FAILED,
+                message=integration_log_service.RUN_FETCH_FAILURE_MESSAGE,
+            )
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Unable to retrieve engagements and tasks from Maconomy",
+                detail=integration_log_service.RUN_FETCH_FAILURE_MESSAGE,
             ) from exc
 
     engagements = build_engagements_payload(jobs, tasks)["engagements"]
@@ -263,6 +274,7 @@ async def sync_engagements_and_tasks(
             message = f"Engagement {jobnumber} already synced - skipped"
         await _safe_create_log(
             session,
+            request_id=request_id,
             mapping_id=None,
             maconomy_jobnumber=jobnumber,
             maconomy_tasknumber=tasknumber,
@@ -272,6 +284,16 @@ async def sync_engagements_and_tasks(
 
     # --- Step 4: nothing new -> no Concur call. ---
     if not selected_engagements:
+        if not skipped_pairs:
+            await _safe_create_log(
+                session,
+                request_id=request_id,
+                mapping_id=None,
+                maconomy_jobnumber=integration_log_service.RUN_LEVEL_CODE,
+                maconomy_tasknumber=integration_log_service.RUN_LEVEL_CODE,
+                status_value=EngagementTaskIntegrationStatus.SKIPPED,
+                message=integration_log_service.RUN_EMPTY_MESSAGE,
+            )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="No new engagements/tasks to sync (all already synced)",
@@ -288,6 +310,7 @@ async def sync_engagements_and_tasks(
         for jobnumber in sent_engagements:
             await _safe_create_log(
                 session,
+                request_id=request_id,
                 mapping_id=None,
                 maconomy_jobnumber=jobnumber,
                 maconomy_tasknumber="",
@@ -297,6 +320,7 @@ async def sync_engagements_and_tasks(
         for jobnumber, tasknumber in sent_tasks:
             await _safe_create_log(
                 session,
+                request_id=request_id,
                 mapping_id=None,
                 maconomy_jobnumber=jobnumber,
                 maconomy_tasknumber=tasknumber,
@@ -340,6 +364,7 @@ async def sync_engagements_and_tasks(
             )
             await _safe_create_log(
                 session,
+                request_id=request_id,
                 mapping_id=None,
                 maconomy_jobnumber=jobnumber,
                 maconomy_tasknumber="",
@@ -354,6 +379,7 @@ async def sync_engagements_and_tasks(
         )
         await _safe_create_log(
             session,
+            request_id=request_id,
             mapping_id=mapping_id,
             maconomy_jobnumber=jobnumber,
             maconomy_tasknumber="",
@@ -369,6 +395,7 @@ async def sync_engagements_and_tasks(
             )
             await _safe_create_log(
                 session,
+                request_id=request_id,
                 mapping_id=None,
                 maconomy_jobnumber=jobnumber,
                 maconomy_tasknumber=tasknumber,
@@ -385,6 +412,7 @@ async def sync_engagements_and_tasks(
         )
         await _safe_create_log(
             session,
+            request_id=request_id,
             mapping_id=mapping_id,
             maconomy_jobnumber=jobnumber,
             maconomy_tasknumber=tasknumber,
@@ -400,6 +428,7 @@ async def sync_engagements_and_tasks(
 
 @router.post("/retry-engagement-sync", response_model=dict[str, Any])
 async def retry_engagement_sync(
+    http_request: Request,
     session: DatabaseSession,
     request: RetryEngagementTaskSyncRequest,
 ) -> dict[str, Any]:
@@ -410,6 +439,8 @@ async def retry_engagement_sync(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="engagement_no is required",
         )
+    request_id = uuid.uuid4()
+    http_request.state.request_id = request_id
     return await retry_engagement_task_sync_service.retry_engagement_task_sync(
-        session, engagement_no=engagement_no
+        session, engagement_no=engagement_no, request_id=request_id
     )

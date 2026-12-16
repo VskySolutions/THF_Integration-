@@ -1,4 +1,4 @@
-"""Create, submit, and approve invoices on one Maconomy instance per invoice."""
+"""Create and approve Maconomy invoices, then post their vendor invoice journals."""
 
 import base64
 import uuid
@@ -45,16 +45,18 @@ class AllocationLineValidationError(ValueError):
         self.reason = reason
 
 
-def _action_failure(exc: MaconomyInvoiceServiceError | httpx.HTTPError) -> str:
+def _action_failure(
+    exc: MaconomyInvoiceServiceError | httpx.HTTPError, *, target: str = "invoice"
+) -> str:
     if isinstance(exc, httpx.HTTPStatusError):
         if exc.response.status_code >= 500:
             return (
                 f"Maconomy returned HTTP {exc.response.status_code}. "
-                "Verify the invoice in Maconomy."
+                f"Verify the {target} in Maconomy."
             )
         return f"Maconomy returned HTTP {exc.response.status_code}."
     if isinstance(exc, httpx.RequestError):
-        return "The request outcome is unknown. Verify the invoice in Maconomy."
+        return f"The request outcome is unknown. Verify the {target} in Maconomy."
     return str(exc)
 
 
@@ -112,6 +114,9 @@ class MaconomyInvoiceService:
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
         self.timeout = 60.0
+
+    def _create_client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(timeout=self.timeout)
 
     async def _get_reconnect_token(self, client: httpx.AsyncClient) -> str:
         shortname = quote(self.settings.maconomy_shortname, safe="")
@@ -279,7 +284,7 @@ class MaconomyInvoiceService:
         if not any(v is not None and str(v).strip() for v in invoice_ids):
             return []
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
+            async with self._create_client() as client:
                 reconnect_token = await self._get_reconnect_token(client)
                 existing = await self._get_maconomy_invoices_by_ids(
                     client, reconnect_token, invoice_ids
@@ -440,6 +445,75 @@ class MaconomyInvoiceService:
 
         return entity_names
 
+    async def get_all_shareholder_names(
+        self,
+        client: httpx.AsyncClient,
+        reconnect_token: str,
+    ) -> set[str]:
+        """Load active Local Spec 10 names for allocation validation."""
+        shortname = quote(self.settings.maconomy_shortname, safe="")
+        url = (
+            f"{self.settings.maconomy_url}"
+            f"/maconomy-api/containers/{shortname}/localspec10lines/filter"
+        )
+        headers = self._container_headers(reconnect_token)
+        limit = 100
+        shareholder_names: set[str] = set()
+
+        for offset in range(0, 100 * limit, limit):
+            try:
+                response = await client.post(
+                    url,
+                    headers=headers,
+                    json={
+                        "restriction": "blocked = false",
+                        "fields": ["description", "localspec10list", "localspec10name"],
+                        "limit": limit,
+                        "offset": offset,
+                    },
+                )
+                response.raise_for_status()
+            except httpx.HTTPError as exc:
+                raise MaconomyInvoiceServiceError(
+                    "Maconomy Shareholder reference request failed"
+                ) from exc
+
+            if response.status_code == httpx.codes.NO_CONTENT:
+                return shareholder_names
+
+            result = _response_object(response, "Shareholder filter")
+            try:
+                records = result["panes"]["filter"]["records"]
+            except (KeyError, TypeError) as exc:
+                raise MaconomyInvoiceServiceError(
+                    "Invalid Maconomy Shareholder filter response"
+                ) from exc
+            if not isinstance(records, list):
+                raise MaconomyInvoiceServiceError(
+                    "Invalid Maconomy Shareholder filter response"
+                )
+
+            for record in records:
+                data = record.get("data") if isinstance(record, dict) else None
+                name = (
+                    _identifier(data.get("localspec10name"))
+                    if isinstance(data, dict)
+                    else ""
+                )
+                if not name:
+                    raise MaconomyInvoiceServiceError(
+                        "Invalid Maconomy Shareholder filter response"
+                    )
+                shareholder_names.add(name)
+
+            if len(records) < limit:
+                return shareholder_names
+
+        raise MaconomyInvoiceServiceError(
+            "Maconomy Shareholder reference retrieval exceeded the "
+            "maximum page ceiling of 100"
+        )
+
     async def get_engagement_tasks(
         self,
         client: httpx.AsyncClient,
@@ -526,15 +600,32 @@ class MaconomyInvoiceService:
     async def create_invoices(
         self, entries: list[dict[str, Any]]
     ) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with self._create_client() as client:
             reconnect_token = await self._get_reconnect_token(client)
             vendor_numbers = await self.get_all_vendor_numbers(client, reconnect_token)
             entity_names = await self.get_all_entity_names(client, reconnect_token)
+            shareholder_lookup: set[str] | MaconomyInvoiceServiceError = set()
+            if any(
+                isinstance(line, dict) and line_value(line, "Custom3")
+                for entry in entries
+                for line in entry["lineItems"]
+            ):
+                try:
+                    shareholder_lookup = await self.get_all_shareholder_names(
+                        client, reconnect_token
+                    )
+                except MaconomyInvoiceServiceError as exc:
+                    shareholder_lookup = exc
 
             results = []
             for entry in entries:
                 result = await self._create_invoice(
-                    client, reconnect_token, vendor_numbers, entity_names, entry
+                    client,
+                    reconnect_token,
+                    vendor_numbers,
+                    entity_names,
+                    entry,
+                    shareholder_lookup=shareholder_lookup,
                 )
                 results.append(result)
             return results
@@ -546,6 +637,8 @@ class MaconomyInvoiceService:
         vendor_numbers: set[str],
         entity_names: set[str],
         entry: dict[str, Any],
+        *,
+        shareholder_lookup: set[str] | MaconomyInvoiceServiceError,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         invoice = entry["invoice"]
         invoice_id = str(
@@ -559,8 +652,12 @@ class MaconomyInvoiceService:
             if vendor_number.casefold() not in vendor_numbers:
                 raise ValueError(f"Vendor {vendor_number} not found in Maconomy")
 
-            instance_url, concurrency_token = await self._open_invoice_instance(
-                client, reconnect_token
+            instance_url, concurrency_token = await self._open_container_instance(
+                client,
+                reconnect_token,
+                self._vendor_invoice_allocation_url(),
+                build_vendor_invoice_allocation_instance_payload(),
+                "invoice allocation",
             )
             card_url = f"{instance_url}/data/panes/card"
             initialized = await self._post_pane(
@@ -593,6 +690,10 @@ class MaconomyInvoiceService:
                     "status": InvoiceActionStatus.SKIPPED.value,
                     "message": "Invoice creation failed.",
                 },
+                "posting": {
+                    "status": InvoiceActionStatus.SKIPPED.value,
+                    "message": "Invoice creation failed.",
+                },
             }, []
 
         invoice_number = _card_line_number(card)
@@ -619,6 +720,7 @@ class MaconomyInvoiceService:
                 invoice_id,
                 line_items,
                 entity_names,
+                shareholder_lookup=shareholder_lookup,
             )
         if any(line["status"] == "FAILED" for line in lines):
             result.update(
@@ -630,21 +732,26 @@ class MaconomyInvoiceService:
                     "status": InvoiceActionStatus.SKIPPED.value,
                     "message": "One or more allocation lines failed.",
                 },
+                posting={
+                    "status": InvoiceActionStatus.SKIPPED.value,
+                    "message": "One or more allocation lines failed.",
+                },
             )
         else:
             result.update(
-                await self._submit_and_approve(
-                    client, reconnect_token, card_url, last_write
+                await self._submit_approve_and_post(
+                    client, reconnect_token, card_url, last_write, journalnumber
                 )
             )
         return result, lines
 
-    async def _submit_and_approve(
+    async def _submit_approve_and_post(
         self,
         client: httpx.AsyncClient,
         reconnect_token: str,
         card_url: str,
         last_write: httpx.Response,
+        journalnumber: str,
     ) -> dict[str, dict[str, str]]:
         action_url = f"{card_url}/0/action;name="
         payload = {"offset": 0, "limit": 100}
@@ -666,6 +773,10 @@ class MaconomyInvoiceService:
                     "status": InvoiceActionStatus.SKIPPED.value,
                     "message": "Invoice submission failed.",
                 },
+                "posting": {
+                    "status": InvoiceActionStatus.SKIPPED.value,
+                    "message": "Invoice submission failed.",
+                },
             }
 
         submission = {
@@ -681,33 +792,93 @@ class MaconomyInvoiceService:
                 payload,
             )
         except (MaconomyInvoiceServiceError, httpx.HTTPError) as exc:
-            approval = {
+            return {
+                "submission": submission,
+                "approval": {
+                    "status": InvoiceActionStatus.FAILED.value,
+                    "message": _action_failure(exc),
+                },
+                "posting": {
+                    "status": InvoiceActionStatus.SKIPPED.value,
+                    "message": "Invoice approval failed.",
+                },
+            }
+
+        approval = {
+            "status": InvoiceActionStatus.SUCCESS.value,
+            "message": "Invoice approved for posting.",
+        }
+        try:
+            await self._post_invoice_journal(client, reconnect_token, journalnumber)
+        except (MaconomyInvoiceServiceError, httpx.HTTPError) as exc:
+            posting = {
                 "status": InvoiceActionStatus.FAILED.value,
-                "message": _action_failure(exc),
+                "message": _action_failure(exc, target="journal"),
             }
         else:
-            approval = {
+            posting = {
                 "status": InvoiceActionStatus.SUCCESS.value,
-                "message": "Invoice approved for posting.",
+                "message": f"Vendor invoice journal {journalnumber} posted.",
             }
-        return {"submission": submission, "approval": approval}
+        return {"submission": submission, "approval": approval, "posting": posting}
 
-    async def _open_invoice_instance(
-        self, client: httpx.AsyncClient, reconnect_token: str
+    async def _post_invoice_journal(
+        self, client: httpx.AsyncClient, reconnect_token: str, journalnumber: str
+    ) -> None:
+        shortname = quote(self.settings.maconomy_shortname, safe="")
+        container_url = (
+            f"{self.settings.maconomy_url}/maconomy-api/containers/"
+            f"{shortname}/vendorinvoices"
+        )
+        instance_url, concurrency_token = await self._open_container_instance(
+            client,
+            reconnect_token,
+            container_url,
+            {"panes": {"card": {"fields": ["journalnumber"]}}},
+            "vendor invoice journal",
+        )
+        loaded = await self._post_pane(
+            client,
+            reconnect_token,
+            concurrency_token,
+            f"{instance_url}/data;journalnumber={quote(journalnumber, safe='')}",
+            {},
+        )
+        card = _response_object(loaded, "vendor invoice journal load")
+        if set(_response_field(card, "card", "journalnumber")) != {journalnumber}:
+            raise MaconomyInvoiceServiceError(
+                f"Maconomy did not load the expected vendor invoice journal {journalnumber}."
+            )
+
+        await self._post_pane(
+            client,
+            reconnect_token,
+            self._get_concurrency_token(loaded),
+            f"{instance_url}/data/panes/card/0/action;name=post",
+            {"offset": 0, "limit": 100},
+        )
+
+    async def _open_container_instance(
+        self,
+        client: httpx.AsyncClient,
+        reconnect_token: str,
+        container_url: str,
+        payload: dict[str, Any],
+        operation: str,
     ) -> tuple[str, str]:
-        instances_url = f"{self._vendor_invoice_allocation_url()}/instances"
+        instances_url = f"{container_url}/instances"
         response = await client.post(
             instances_url,
             headers=self._container_headers(reconnect_token),
-            json=build_vendor_invoice_allocation_instance_payload(),
+            json=payload,
         )
         response.raise_for_status()
-        result = _response_object(response, "invoice allocation instance")
+        result = _response_object(response, f"{operation} instance")
         try:
             instance_id = uuid.UUID(result["meta"]["containerInstanceId"])
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             raise MaconomyInvoiceServiceError(
-                "Invalid Maconomy invoice allocation instance ID"
+                f"Invalid Maconomy {operation} instance ID"
             ) from exc
         return f"{instances_url}/{instance_id}", self._get_concurrency_token(response)
 
@@ -734,6 +905,8 @@ class MaconomyInvoiceService:
         invoice_id: str,
         line_items: list[dict[str, Any]],
         entity_names: set[str],
+        *,
+        shareholder_lookup: set[str] | MaconomyInvoiceServiceError,
     ) -> tuple[list[dict[str, Any]], httpx.Response]:
         table_url = f"{instance_url}/data/panes/table"
         blocked_reason = None
@@ -763,7 +936,17 @@ class MaconomyInvoiceService:
                 await self._validate_line(
                     client, reconnect_token, line, entity_names, engagement_tasks
                 )
-                payload = map_concur_invoice_line_to_allocation_row(line)
+                shareholder_name = line_value(line, "Custom3")
+                if shareholder_name:
+                    if isinstance(shareholder_lookup, MaconomyInvoiceServiceError):
+                        raise AllocationLineValidationError(
+                            str(shareholder_lookup), "SHAREHOLDER_LOOKUP_FAILED"
+                        ) from shareholder_lookup
+                    if shareholder_name not in shareholder_lookup:
+                        shareholder_name = "-"
+                payload = map_concur_invoice_line_to_allocation_row(
+                    line, shareholder_name=shareholder_name or None
+                )
                 response = await self._post_pane(
                     client, reconnect_token, concurrency_token, table_url, payload
                 )

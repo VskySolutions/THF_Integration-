@@ -36,6 +36,10 @@ from app.features.sap_concur_vendor_integration.models import (  # noqa: F401
     SAPConcurVendorIntegrationLog,
     SAPConcurVendorMapping,
 )
+from app.features.sap_concur_vendor_payment_integration.models import (  # noqa: F401
+    SAPConcurVendorPaymentIntegrationLog,
+    SAPConcurVendorPaymentMapping,
+)
 
 config = context.config
 

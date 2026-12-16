@@ -9,10 +9,15 @@ from app.features.sap_concur_engagements_and_tasks_integration.models.integratio
     SAPConcurEngagementTaskIntegrationLog,
 )
 
+RUN_LEVEL_CODE = "N/A"
+RUN_FETCH_FAILURE_MESSAGE = "Unable to retrieve engagements and tasks from Maconomy"
+RUN_EMPTY_MESSAGE = "No eligible engagements or tasks were found to sync"
+
 
 async def create_log(
     session: AsyncSession,
     *,
+    request_id: uuid.UUID,
     mapping_id: uuid.UUID | None,
     maconomy_jobnumber: str,
     maconomy_tasknumber: str,
@@ -22,6 +27,7 @@ async def create_log(
 ) -> SAPConcurEngagementTaskIntegrationLog:
     settings = get_settings()
     integration_log = SAPConcurEngagementTaskIntegrationLog(
+        request_id=request_id,
         sap_concur_engagement_task_mapping_id=mapping_id,
         maconomy_jobnumber=maconomy_jobnumber,
         maconomy_tasknumber=maconomy_tasknumber,

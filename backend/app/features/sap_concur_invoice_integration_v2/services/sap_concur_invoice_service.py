@@ -2,7 +2,7 @@
 
 import asyncio
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, ClassVar
 from urllib.parse import quote
 
@@ -38,10 +38,6 @@ class SAPConcurInvoiceService:
     # never run unbounded if a NextPage URL misbehaves.
     _MAX_PAGES: ClassVar[int] = 500
 
-    # Fixed digest search cutoff — product decision (not user input).
-    # Concur's real parameter name is camelCase `createDateAfter`
-    # (live-verified; `createddateafter` is rejected with 400).
-    _DIGEST_CREATE_DATE_AFTER: ClassVar[str] = "2026-11-10"
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
@@ -203,8 +199,6 @@ class SAPConcurInvoiceService:
             "Content-Type": "application/x-www-form-urlencoded",
         }
         page_one_params: dict[str, Any] = {
-            # "createDateAfter": self._DIGEST_CREATE_DATE_AFTER,
-            # # "VendorInvoiceNumber": "1223546",
             "approvalStatus": "R_APPR",
             "lastModifiedDateAfter": yesterday.isoformat(),
             "lastModifiedDateBefore": tomorrow.isoformat(),
@@ -313,6 +307,102 @@ class SAPConcurInvoiceService:
             ) from exc
 
         return all_items
+
+    async def get_retry_invoice_ids(
+        self, *, start_date: date, end_date: date
+    ) -> list[str]:
+        """Find approved payment request IDs within the selected calendar dates."""
+        url = httpx.URL(
+            f"{self.settings.sap_concur_api_base_url}/api/v3.0/invoice/paymentrequestdigests"
+        )
+        one_day = timedelta(days=1)
+        # Expand Concur's before/after bounds, then check the exact range below.
+        params: dict[str, str] | None = {
+            "approvalStatus": "R_APPR",
+            "lastModifiedDateAfter": (start_date - one_day).isoformat(),
+            "lastModifiedDateBefore": (end_date + one_day).isoformat(),
+        }
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+        invoice_ids: dict[str, None] = {}
+        seen_pages: set[httpx.URL] = set()
+        origin = (url.scheme, url.host, url.port)
+
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                for _ in range(self._MAX_PAGES):
+                    response = await self._request_with_auth(
+                        client, "GET", str(url), headers=headers, params=params
+                    )
+                    response.raise_for_status()
+                    seen_pages.add(response.url)
+                    try:
+                        payload = response.json()
+                    except ValueError as exc:
+                        raise SAPConcurInvoiceServiceError(
+                            "Invalid Concur invoice digests response"
+                        ) from exc
+                    if not isinstance(payload, dict):
+                        raise SAPConcurInvoiceServiceError(
+                            "Invalid Concur invoice digests response"
+                        )
+
+                    items = payload.get("Items")
+                    if items is None or items == []:
+                        fallback = payload.get("PaymentRequestDigest")
+                        if isinstance(fallback, list):
+                            items = fallback
+                    if not isinstance(items, list):
+                        raise SAPConcurInvoiceServiceError(
+                            "Invalid Concur invoice digests response"
+                        )
+
+                    for item in items:
+                        if not isinstance(item, dict):
+                            raise SAPConcurInvoiceServiceError(
+                                "Invalid Concur invoice digest"
+                            )
+                        try:
+                            modified_date = datetime.fromisoformat(
+                                item.get("LastModifiedDate")
+                            ).date()
+                        except (TypeError, ValueError) as exc:
+                            raise SAPConcurInvoiceServiceError(
+                                "Invalid Concur invoice digest LastModifiedDate"
+                            ) from exc
+                        if start_date <= modified_date <= end_date:
+                            invoice_id = str(
+                                item.get("PaymentRequestId") or item.get("Id") or ""
+                            ).strip()
+                            if invoice_id:
+                                invoice_ids[invoice_id] = None
+
+                    next_page = payload.get("NextPage")
+                    if next_page is None or (
+                        isinstance(next_page, str) and not next_page.strip()
+                    ):
+                        return list(invoice_ids)
+                    if not isinstance(next_page, str):
+                        raise SAPConcurInvoiceServiceError(
+                            "Invalid Concur invoice digest pagination URL"
+                        )
+                    url = response.url.join(next_page.strip())
+                    if (url.scheme, url.host, url.port) != origin or url in seen_pages:
+                        raise SAPConcurInvoiceServiceError(
+                            "Invalid Concur invoice digest pagination URL"
+                        )
+                    params = None
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
+            raise SAPConcurInvoiceServiceError(
+                "SAP Concur invoice digests request failed"
+            ) from exc
+
+        raise SAPConcurInvoiceServiceError(
+            "Concur invoice digest pagination exceeded the "
+            f"maximum page ceiling of {self._MAX_PAGES}"
+        )
 
     # FR-4: GET invoice detail + line items by Id (no payload).
     async def get_invoice_details(

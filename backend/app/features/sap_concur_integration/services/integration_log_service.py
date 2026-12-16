@@ -1,6 +1,10 @@
 import uuid
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager, suppress
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -10,7 +14,92 @@ from app.features.sap_concur_integration.constants import (
     ProcessingStage,
 )
 
-from app.features.sap_concur_integration.models.integration_log import SAPConcurIntegrationLog
+from app.features.sap_concur_integration.models.integration_log import (
+    SAPConcurIntegrationLog,
+)
+
+
+@dataclass
+class _ExecutionWarnings:
+    request_id: uuid.UUID
+    pending: list[dict[str, str]] = field(default_factory=list)
+    first_log_id: uuid.UUID | None = None
+    first_log_details: dict | None = None
+
+
+_execution_warnings: ContextVar[_ExecutionWarnings | None] = ContextVar(
+    "expense_execution_warnings", default=None
+)
+_report_warnings: ContextVar[list[dict[str, str]] | None] = ContextVar(
+    "expense_report_warnings", default=None
+)
+
+
+@asynccontextmanager
+async def capture_execution_warnings(
+    session: AsyncSession, *, request_id: uuid.UUID | None = None
+) -> AsyncIterator[None]:
+    execution = _ExecutionWarnings(request_id=request_id or uuid.uuid4())
+    token = _execution_warnings.set(execution)
+    try:
+        yield
+    finally:
+        try:
+            if execution.first_log_id is not None and execution.pending:
+                # Warnings from later requests belong to the first persisted outcome.
+                await session.execute(
+                    update(SAPConcurIntegrationLog)
+                    .where(SAPConcurIntegrationLog.id == execution.first_log_id)
+                    .values(
+                        details=_with_warnings(
+                            execution.first_log_details, execution.pending
+                        )
+                    )
+                )
+                await session.commit()
+        except Exception:
+            await rollback_failed_write(session)
+        finally:
+            _execution_warnings.reset(token)
+
+
+@contextmanager
+def capture_report_warnings() -> Iterator[None]:
+    token = _report_warnings.set([])
+    try:
+        yield
+    finally:
+        _report_warnings.reset(token)
+
+
+def record_warning(
+    code: str,
+    stage: str,
+    message: str,
+    *,
+    execution_wide: bool = False,
+) -> None:
+    execution = _execution_warnings.get()
+    report = _report_warnings.get()
+    if execution is not None and (execution_wide or report is None):
+        pending = execution.pending
+    else:
+        pending = report
+    if pending is not None:
+        pending.append({"code": code, "stage": stage, "message": message})
+
+
+async def rollback_failed_write(session: AsyncSession) -> None:
+    # Recovery of the logging transaction must not replace the workflow outcome.
+    with suppress(Exception):
+        await session.rollback()
+
+
+def _with_warnings(details: dict | None, warnings: list[dict[str, str]]) -> dict | None:
+    if not warnings:
+        return details
+    details = details or {}
+    return {**details, "warnings": [*details.get("warnings", []), *warnings]}
 
 
 async def create_log(
@@ -26,8 +115,20 @@ async def create_log(
     processing_stage: ProcessingStage | None = None,
     details: dict | None = None,
 ) -> SAPConcurIntegrationLog:
+    execution = _execution_warnings.get()
+    report = _report_warnings.get()
+    first_execution_log = (
+        execution if execution is not None and execution.first_log_id is None else None
+    )
+    batch_warnings = (
+        first_execution_log.pending if first_execution_log is not None else []
+    )
+    warnings = [*batch_warnings, *(report or [])]
+    details = _with_warnings(details, warnings)
+
     settings = get_settings()
     integration_log = SAPConcurIntegrationLog(
+        request_id=execution.request_id if execution is not None else None,
         sap_concur_expensesheet_expensereport_mapping_id=mapping_id,
         instance=settings.maconomy_shortname,
         base_url=settings.maconomy_url,
@@ -43,6 +144,12 @@ async def create_log(
     )
     session.add(integration_log)
     await session.commit()
+    if first_execution_log is not None:
+        first_execution_log.first_log_id = integration_log.id
+        first_execution_log.first_log_details = details
+        first_execution_log.pending.clear()
+    if report is not None:
+        report.clear()
     await session.refresh(integration_log)
     return integration_log
 

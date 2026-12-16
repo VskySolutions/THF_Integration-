@@ -39,6 +39,7 @@ _RETRY_TIMEOUT_SECONDS = 60.0
 async def _safe_retry_log(
     session: AsyncSession,
     *,
+    request_id: uuid.UUID,
     mapping_id: uuid.UUID | None,
     sap_concur_vendor_code: str | None,
     maconomy_vendor_code: str | None,
@@ -49,6 +50,7 @@ async def _safe_retry_log(
     try:
         await integration_log_service.create_log(
             session,
+            request_id=request_id,
             mapping_id=mapping_id,
             sap_concur_vendor_code=sap_concur_vendor_code,
             maconomy_vendor_code=maconomy_vendor_code,
@@ -56,8 +58,8 @@ async def _safe_retry_log(
             action=VendorIntegrationAction.RETRY_CREATE,
             message=message,
         )
-    except Exception as exc:
-        print(f"[vendor-retry-log] failed to persist integration log: {exc}")
+    except Exception:
+        pass
 
 
 async def _upsert_mapping(
@@ -87,11 +89,7 @@ async def _upsert_mapping(
             mapping.maconomy_vendor_code = maconomy_vendor_code
             await session.commit()
         return mapping.id
-    except Exception as exc:
-        print(
-            f"[vendor-retry-log] failed to persist mapping for "
-            f"{sap_concur_vendor_code}: {exc}"
-        )
+    except Exception:
         return None
 
 
@@ -99,6 +97,7 @@ async def retry_vendor_sync(
     session: AsyncSession,
     *,
     vendor_code: str,
+    request_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
     """Retry one SAP Concur vendor into Maconomy.
 
@@ -115,9 +114,11 @@ async def retry_vendor_sync(
             detail="vendor_code is required",
         )
 
+    if request_id is None:
+        request_id = uuid.uuid4()
     try:
         return await _run_retry_vendor_sync(
-            session, vendor_code=normalized_code
+            session, vendor_code=normalized_code, request_id=request_id
         )
     except HTTPException:
         # Inner paths already wrote their single log row before raising.
@@ -126,6 +127,7 @@ async def retry_vendor_sync(
         # Gap protection: unexpected error that bypassed all inner log paths.
         await _safe_retry_log(
             session,
+            request_id=request_id,
             mapping_id=None,
             sap_concur_vendor_code=normalized_code,
             maconomy_vendor_code=None,
@@ -139,6 +141,7 @@ async def _run_retry_vendor_sync(
     session: AsyncSession,
     *,
     vendor_code: str,
+    request_id: uuid.UUID,
 ) -> dict[str, Any]:
     try:
         concur_vendor = await SAPConcurVendorService().get_vendor_by_code(
@@ -147,6 +150,7 @@ async def _run_retry_vendor_sync(
     except SAPConcurVendorServiceError as exc:
         await _safe_retry_log(
             session,
+            request_id=request_id,
             mapping_id=None,
             sap_concur_vendor_code=vendor_code,
             maconomy_vendor_code=None,
@@ -164,6 +168,7 @@ async def _run_retry_vendor_sync(
     if concur_vendor is None:
         await _safe_retry_log(
             session,
+            request_id=request_id,
             mapping_id=None,
             sap_concur_vendor_code=vendor_code,
             maconomy_vendor_code=None,
@@ -187,6 +192,7 @@ async def _run_retry_vendor_sync(
         except MaconomyServiceError as exc:
             await _safe_retry_log(
                 session,
+                request_id=request_id,
                 mapping_id=None,
                 sap_concur_vendor_code=vendor_code,
                 maconomy_vendor_code=None,
@@ -208,6 +214,7 @@ async def _run_retry_vendor_sync(
             message = "Vendor already exists in Maconomy - skipped"
             await _safe_retry_log(
                 session,
+                request_id=request_id,
                 mapping_id=None,
                 sap_concur_vendor_code=vendor_code,
                 maconomy_vendor_code=existing_code or None,
@@ -231,6 +238,7 @@ async def _run_retry_vendor_sync(
         except MaconomyServiceError as exc:
             await _safe_retry_log(
                 session,
+                request_id=request_id,
                 mapping_id=None,
                 sap_concur_vendor_code=vendor_code,
                 maconomy_vendor_code=None,
@@ -255,6 +263,7 @@ async def _run_retry_vendor_sync(
         message = "Vendor created in Maconomy"
         await _safe_retry_log(
             session,
+            request_id=request_id,
             mapping_id=mapping_id,
             sap_concur_vendor_code=vendor_code,
             maconomy_vendor_code=created_code or None,

@@ -9,10 +9,14 @@ from app.features.sap_concur_vendor_integration.models.integration_log import (
     VendorIntegrationStatus,
 )
 
+BATCH_EMPTY_MESSAGE = "No vendors fetched from concur"
+BATCH_FETCH_FAILURE_PREFIX = "Failed to fetch vendors from SAP Concur:"
+
 
 async def create_log(
     session: AsyncSession,
     *,
+    request_id: uuid.UUID,
     mapping_id: uuid.UUID | None,
     sap_concur_vendor_code: str | None,
     maconomy_vendor_code: str | None,
@@ -22,6 +26,7 @@ async def create_log(
 ) -> SAPConcurVendorIntegrationLog:
     settings = get_settings()
     integration_log = SAPConcurVendorIntegrationLog(
+        request_id=request_id,
         sap_concur_vendor_mapping_id=mapping_id,
         sap_concur_vendor_code=sap_concur_vendor_code,
         maconomy_vendor_code=maconomy_vendor_code,

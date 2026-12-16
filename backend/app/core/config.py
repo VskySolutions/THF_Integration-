@@ -53,6 +53,8 @@ class Settings(BaseSettings):
     maconomy_shortname: str
     maconomy_username: str
     maconomy_password: SecretStr
+    maconomy_vendor_payment_account_no: str = ""
+    maconomy_vendor_payment_company_no: str = ""
 
     # Caseware Cloud integration settings
     caseware_cloud_base_url: AnyHttpUrl = AnyHttpUrl(

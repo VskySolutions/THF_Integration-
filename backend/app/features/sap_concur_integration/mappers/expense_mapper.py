@@ -1,82 +1,26 @@
 from typing import Any
-from decimal import Decimal
 
-# Department code mapping: SAP Concur department name -> Maconomy code
-DEPARTMENT_CODE_MAPPING = {
-    "Assurance": "1",
-    "Tax": "2",
-    "Admin": "3",
-    "GCS": "4",
-    "CAS": "5",
-}
-
-LOCATION_CODE_MAPPING = {
-    "Dade City": "DDC",
-    "Lakeland": "LKL",
-    "Panama City": "PCB",
-    "Tallahassee": "TLH",
-    "Tampa": "TPA"
-}
-
-DEFAULT_DEPARTMENT_CODE = "-"
 DEFAULT_LOCATION_CODE = "-"
 DEFAULT_EXPENSE_TYPE_CODE = "-"
-
-
-def get_location_code(department_name: str) -> str:
-    """
-    Convert SAP Concur department name to Maconomy department code.
-    
-    Args:
-        department_name: SAP Concur department name (e.g., "Admin", "Assurance")
-        
-    Returns:
-        Maconomy department code (e.g., "ADM", "AUD") or default code "-" if not found
-    """
-    if not department_name:
-        return DEFAULT_LOCATION_CODE
-    return LOCATION_CODE_MAPPING.get(department_name, DEFAULT_LOCATION_CODE)
-
-
-def get_department_code(location_name: str) -> str:
-    """
-    Convert SAP Concur department name to Maconomy department code.
-    
-    Args:
-        department_name: SAP Concur department name (e.g., "Admin", "Assurance")
-        
-    Returns:
-        Maconomy department code (e.g., "ADM", "AUD") or default code "-" if not found
-    """
-    if not location_name:
-        return DEFAULT_LOCATION_CODE
-    return DEPARTMENT_CODE_MAPPING.get(location_name, DEFAULT_LOCATION_CODE)
 
 
 def map_concur_expense_to_maconomy_expense(
     expense_data: dict[str, Any],
     expense_sheet_number: str | None = None,
     employee_number: str | None = None,
-    custom_data_values: dict[str, Any] | None = None,
     job_number: str | None = None,
     task_code: str | None = None,
+    *,
+    entity_name: str | None = None,
+    location_code: str | None = None,
 ) -> dict[str, Any]:
     expense_id = expense_data.get("expenseId")
-    expense_type = expense_data.get("expenseType", {}).get("name")
     transaction_date = expense_data.get("transactionDate")
     amount = expense_data.get("approvedAmount", {}).get("value")
     currency = expense_data.get("approvedAmount", {}).get("currencyCode")
     exchangerate = expense_data.get("exchangerate", {}).get("value")
     business_purpose = expense_data.get("businessPurpose")
     vendor_description = expense_data.get("vendor", {}).get("description")
-
-    # Extract custom data values with fallback to existing logic
-    custom_location = custom_data_values.get("location", "") if custom_data_values else ""
-    custom_department = custom_data_values.get("department", "") if custom_data_values else ""
-    custom_travel_reason = custom_data_values.get("travel_reason", "") if custom_data_values else ""
-    custom_job_number = custom_data_values.get("job_number", "") if custom_data_values else ""
-    custom_task_code = custom_data_values.get("task_code", "") if custom_data_values else ""
-    custom_engagement = custom_data_values.get("Engagement_number", "") if custom_data_values else ""
 
     if not expense_id:
         raise ValueError("SAP Concur expense_id are required")
@@ -88,9 +32,9 @@ def map_concur_expense_to_maconomy_expense(
     # Start with base payload
     payload_data = {
         "text": str(business_purpose),
-        "specification4name": get_location_code(custom_location),
+        "specification4name": location_code or DEFAULT_LOCATION_CODE,
         "entrydate": str(transaction_date),
-        "entityname": get_department_code(custom_department),
+        "entityname": entity_name or "-",
         "currency": str(currency),
         "unitpricecurrency": float(amount)* 100 if amount is not None else 0.0,
         "numberof": float(exchangerate) if exchangerate is not None else 1.0,

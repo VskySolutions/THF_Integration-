@@ -26,6 +26,7 @@ class SAPConcurInvoiceIntegrationLogV2(Base):
     __tablename__ = "sap_concur_invoice_integration_logs_v2"
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    request_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True, index=True)
     sap_concur_invoice_mapping_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("sap_concur_invoice_mapping_v2.id"), nullable=True
     )

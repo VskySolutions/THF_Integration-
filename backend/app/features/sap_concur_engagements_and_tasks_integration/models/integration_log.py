@@ -40,6 +40,7 @@ class SAPConcurEngagementTaskIntegrationLog(Base):
     __tablename__ = "sap_concur_engagement_task_integration_logs"
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    request_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True, index=True)
     # Nullable: set for per-engagement/task logs; NULL for run-level
     # entries (fetch/summary) — mirrors the invoice log's mapping FK.
     sap_concur_engagement_task_mapping_id: Mapped[uuid.UUID | None] = (
