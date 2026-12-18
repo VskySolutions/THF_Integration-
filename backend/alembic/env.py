@@ -12,6 +12,7 @@ from app.features.sap_concur_integration.models import (  #noqa: F401
 #paycor model imort
 from app.features.paycor_integration.models import (  # noqa: F401
     PaycorEmployeeMappingLog,
+    EmployeeSyncExecution,
     PaycorIntegrationLog,
 )
 from app.core.config import get_settings

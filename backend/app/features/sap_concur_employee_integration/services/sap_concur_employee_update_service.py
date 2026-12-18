@@ -12,6 +12,7 @@ Handles:
 from datetime import datetime, timezone
 import json
 import logging
+import uuid
 from typing import Any
 
 import httpx
@@ -19,6 +20,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
+from app.features.paycor_integration.services.integration_log_service import current_run_id
 from app.features.sap_concur_employee_integration.mappers.employee_mapper import (
     ENTERPRISE_USER_SCHEMA,
     map_maconomy_employee_to_scim_patch,
@@ -84,6 +86,8 @@ class SAPConcurEmployeeUpdateService:
     ) -> EmployeeSyncLog:
         """Create an audit/error log entry in `employee_sync_log`."""
         log_entry = EmployeeSyncLog(
+            attempt_id=uuid.uuid4(),
+            run_id=current_run_id(),
             tracking_id=tracking_id,
             maconomy_employee_number=str(maconomy_employee_number).strip(),
             sap_concur_user_id=sap_concur_user_id,

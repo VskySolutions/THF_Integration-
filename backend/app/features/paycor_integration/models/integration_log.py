@@ -8,6 +8,7 @@ from sqlalchemy import (
     DateTime,
     Enum,
     ForeignKey,
+    String,
     Text,
     func,
 )
@@ -94,3 +95,8 @@ class PaycorIntegrationLog(Base):
     ] = relationship(
         back_populates="integration_logs",
     )
+
+    attempt_id: Mapped[uuid.UUID | None] = mapped_column(index=True, nullable=True)
+    run_id: Mapped[uuid.UUID | None] = mapped_column(index=True, nullable=True)
+    destination: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    step: Mapped[str | None] = mapped_column(String(32), nullable=True)

@@ -220,6 +220,14 @@ class PaycorEmployeeSyncService:
         results: list[dict[str, Any]] = []
 
         for raw_employee in employees_to_process:
+            integration_log_service.record_legal_entity(
+                raw_employee.get("legalEntityId")
+                or (
+                    raw_employee["legalEntity"].get("id")
+                    if isinstance(raw_employee.get("legalEntity"), dict)
+                    else None
+                )
+            )
             try:
                 enriched_raw_employee = (
                     self.paycor_service
@@ -343,6 +351,8 @@ class PaycorEmployeeSyncService:
                 "Paycor employee was not found"
             )
 
+        integration_log_service.record_legal_entity(employee.get("legalEntityId"))
+
         (
             entities_by_description,
             active_entities_by_code,
@@ -451,6 +461,8 @@ class PaycorEmployeeSyncService:
             raise PaycorEmployeeSyncServiceError(
                 "Paycor employee was not found"
             )
+
+        integration_log_service.record_legal_entity(employee.get("legalEntityId"))
 
         (
             entities_by_description,
@@ -653,6 +665,15 @@ class PaycorEmployeeSyncService:
                 not in maconomy_employee_numbers
             ):
                 continue
+
+            integration_log_service.record_legal_entity(
+                raw_employee.get("legalEntityId")
+                or (
+                    raw_employee["legalEntity"].get("id")
+                    if isinstance(raw_employee.get("legalEntity"), dict)
+                    else None
+                )
+            )
 
             maconomy_employee_number: str | None = (
                 paycor_employee_number
@@ -1144,6 +1165,20 @@ class PaycorEmployeeSyncService:
         }
 
     async def _sync_mapped_employee(
+        self,
+        session: AsyncSession,
+        employee: dict[str, Any],
+        *,
+        maconomy_employee_numbers: set[str],
+    ) -> dict[str, Any]:
+        with integration_log_service.employee_attempt():
+            return await self._sync_mapped_employee_attempt(
+                session,
+                employee,
+                maconomy_employee_numbers=maconomy_employee_numbers,
+            )
+
+    async def _sync_mapped_employee_attempt(
         self,
         session: AsyncSession,
         employee: dict[str, Any],
@@ -1748,6 +1783,7 @@ class PaycorEmployeeSyncService:
                 status=IntegrationStatus.FAILED,
                 action=IntegrationAction.CREATE,
                 message=vendor_failure_message,
+                step="vendor",
             )
 
         else:
@@ -1914,7 +1950,6 @@ class PaycorEmployeeSyncService:
                     status=SAPConcurUserCreationStatus.SUCCESS,
                     sap_concur_user_id=concur_user_id,
                 )
-                message_notes.append("SAP Concur user created")
             else:
                 error_text = "SAP Concur user creation returned no created records"
                 if details and isinstance(details[0], dict) and details[0].get("error"):
@@ -1929,14 +1964,12 @@ class PaycorEmployeeSyncService:
                     status=SAPConcurUserCreationStatus.FAILURE,
                     error_message=error_text,
                 )
-                message_notes.append(f"SAP Concur user creation failed: {error_text}")
 
         except Exception as exc:  # Deliberate: never fail employee record
             concur_failure_message = (
                 f"SAP Concur user creation failed for "
                 f"{maconomy_employee_number}: {exc}"
             )
-            message_notes.append(concur_failure_message)
 
             await SAPConcurEmployeeLogService.record_sap_concur_result(
                 session,
@@ -2082,6 +2115,7 @@ class PaycorEmployeeSyncService:
                 status=IntegrationStatus.FAILED,
                 action=IntegrationAction.UPDATE,
                 message=message,
+                step="dimensions",
             )
             return message
 
@@ -2102,6 +2136,7 @@ class PaycorEmployeeSyncService:
             status=IntegrationStatus.SUCCESS,
             action=IntegrationAction.UPDATE,
             message=message,
+            step="dimensions",
         )
         return message
 
@@ -2704,6 +2739,7 @@ class PaycorEmployeeSyncService:
         action: IntegrationAction = (
             IntegrationAction.CREATE
         ),
+        step: str = "employee",
     ) -> None:
         await integration_log_service.create_log(
             session,
@@ -2716,6 +2752,7 @@ class PaycorEmployeeSyncService:
             status=status,
             action=action,
             message=message,
+            step=step,
         )
 
     @staticmethod

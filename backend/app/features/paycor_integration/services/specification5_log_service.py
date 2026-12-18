@@ -16,6 +16,7 @@ from app.features.paycor_integration.models.employee_mapping_log import (
 from app.features.paycor_integration.models.integration_log import (
     PaycorIntegrationLog,
 )
+from app.features.paycor_integration.services.integration_log_service import current_attempt_id, current_run_id
 
 
 class Specification5LogService:
@@ -51,6 +52,10 @@ class Specification5LogService:
         )
 
         log_entry = PaycorIntegrationLog(
+            attempt_id=current_attempt_id(),
+            run_id=current_run_id(),
+            destination="PAYCOR_MACONOMY",
+            step="specification5",
             paycor_employee_mapping_log_id=mapping.id,
             paycor_employee_id=paycor_employee_id,
             paycor_employee_number=paycor_employee_number,

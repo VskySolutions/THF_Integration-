@@ -1,5 +1,31 @@
 {% extends "base.html" %}
 
+{% macro execution_table(runs, table_id) %}
+<div class="table-responsive">
+    <table id="{{ table_id }}" class="table table-hover align-middle w-100">
+        <thead><tr><th>Time (UTC)</th><th>Legal entity</th><th>Action</th><th>Status</th>
+            <th>Success</th><th>Failed</th><th>Skipped</th><th>Result</th><th data-orderable="false">Details</th></tr></thead>
+        <tbody>
+        {% for run in runs %}
+        <tr>
+            <td data-order="{{ run.started_at.isoformat() }}">{{ run.started_at.strftime('%d %b %Y, %H:%M:%S') }}</td>
+            <td>{{ run.legal_entities | join(', ') if run.legal_entities else '—' }}</td>
+            <td>{{ run.action | title }}</td><td>{{ run.status | title }}</td>
+            <td>{{ run.succeeded }}</td><td>{{ run.failed }}</td><td>{{ run.skipped }}</td>
+            <td class="message-cell" title="{{ run.message or '' }}">{{ run.message or 'In progress' }}</td>
+            <td><button type="button" class="btn btn-sm btn-outline-secondary view-execution"
+                data-bs-toggle="modal" data-bs-target="#executionDetailModal"
+                data-created="{{ run.started_at.strftime('%d %b %Y, %H:%M:%S UTC') }}"
+                data-action="{{ run.action }}" data-status="{{ run.status }}"
+                data-summary="{{ run.message or 'In progress' }}"
+                data-employees="{{ run.display_results | tojson | forceescape }}">View details</button></td>
+        </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% endmacro %}
+
 {% block title %}Paycor to Maconomy{% endblock %}
 
 {% block head %}
@@ -168,11 +194,11 @@
             {% if metrics.latest_activity %}
             <div class="text-lg-end">
                 <div class="text-secondary small">Last run</div>
-                <div class="fw-semibold">{{ metrics.latest_activity.created_on_utc.strftime('%d %b %Y, %H:%M:%S') }} UTC
+                <div class="fw-semibold">{{ metrics.latest_activity.started_at.strftime('%d %b %Y, %H:%M:%S') }} UTC
                 </div>
                 <span
-                    class="badge {{ 'text-bg-success' if metrics.latest_activity.status.value == 'SUCCESS' else 'text-bg-danger' }}">
-                    {{ metrics.latest_activity.status.value | title }}
+                    class="badge {{ 'text-bg-success' if metrics.latest_activity.status == 'SUCCESS' else 'text-bg-danger' }}">
+                    {{ metrics.latest_activity.status | title }}
                 </span>
             </div>
             {% endif %}
@@ -254,15 +280,15 @@
                     <button class="nav-link active" id="activity-tab" data-bs-toggle="tab"
                         data-bs-target="#activity-pane" type="button" role="tab" aria-controls="activity-pane"
                         aria-selected="true">
-                        Employee activity
-                        <span class="badge text-bg-light border ms-1">{{ activity_logs | length }}</span>
+                        Paycor &rarr; Maconomy
+                        <span class="badge text-bg-light border ms-1">{{ paycor_runs | length }}</span>
                     </button>
                 </li>
                 <li class="nav-item" role="presentation">
                     <button class="nav-link" id="updates-tab" data-bs-toggle="tab" data-bs-target="#updates-pane"
                         type="button" role="tab" aria-controls="updates-pane" aria-selected="false">
-                        Updates
-                        <span class="badge text-bg-light border ms-1">{{ update_logs | length }}</span>
+                        Maconomy &rarr; SAP Concur
+                        <span class="badge text-bg-light border ms-1">{{ sap_runs | length }}</span>
                     </button>
                 </li>
             </ul>
@@ -270,8 +296,9 @@
             <div class="tab-content pt-4" id="paycorEmployeeTabContent">
                 <div class="tab-pane fade show active" id="activity-pane" role="tabpanel" aria-labelledby="activity-tab"
                     tabindex="0">
-                    <p class="text-secondary small mb-3">Create and update outcomes recorded for individual Paycor
-                        employees.</p>
+                    <p class="text-secondary small mb-3">One row per Create or Update execution, including runs with no employee changes.</p>
+                    {{ execution_table(paycor_runs, 'paycorExecutionTable') }}
+                    <details class="mt-4"><summary>Legacy individual records (before execution tracking)</summary>
                     <div class="table-responsive">
                         <table id="paycorActivityTable" class="table table-hover align-middle w-100">
                             <thead>
@@ -319,18 +346,21 @@
                                             data-message="{{ log.message or 'No result message recorded' }}"
                                             data-mapping-id="{{ log.paycor_employee_mapping_log_id or 'Not available' }}"
                                             data-maconomy-number="{{ mapping.maconomy_employee_number if mapping and mapping.maconomy_employee_number else 'Not available' }}"
-                                            data-base-url="{{ log.base_url }}">View details</button>
+                                            data-base-url="{{ log.base_url }}"
+                                            data-steps="{{ log.step_logs | tojson | forceescape }}">View details</button>
                                     </td>
                                 </tr>
                                 {% endfor %}
                             </tbody>
                         </table>
                     </div>
+                    </details>
                 </div>
 
                 <div class="tab-pane fade" id="updates-pane" role="tabpanel" aria-labelledby="updates-tab" tabindex="0">
-                    <p class="text-secondary small mb-3">Incremental update outcomes recorded for employees synchronized
-                        between Maconomy and SAP Concur.</p>
+                    <p class="text-secondary small mb-3">SAP Concur user create and update outcomes, including user creation during Paycor onboarding.</p>
+                    {{ execution_table(sap_runs, 'sapExecutionTable') }}
+                    <details class="mt-4"><summary>Legacy individual records (before execution tracking)</summary>
                     <div class="table-responsive">
                         <table id="updatesActivityTable" class="table table-hover align-middle w-100">
                             <thead>
@@ -402,11 +432,34 @@
                             </tbody>
                         </table>
                     </div>
+                    </details>
                 </div>
             </div>
         </div>
     </section>
 </main>
+
+<div class="modal fade" id="executionDetailModal" tabindex="-1" aria-labelledby="executionDetailModalLabel" aria-hidden="true">
+    <div class="modal-dialog modal-xl modal-dialog-centered modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header"><h2 class="modal-title fs-5" id="executionDetailModalLabel">Employee execution</h2>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+            <div class="modal-body p-4">
+                <div class="row g-3 mb-3"><div class="col-sm-4"><div class="detail-label">Time</div><div id="executionTime"></div></div>
+                    <div class="col-sm-4"><div class="detail-label">Action</div><div id="executionAction"></div></div>
+                    <div class="col-sm-4"><div class="detail-label">Status</div><div id="executionStatus"></div></div></div>
+                <div class="detail-message mb-4" id="executionSummary"></div>
+                <h3 class="h6 fw-bold">Employee outcomes</h3>
+                <p class="small text-secondary">Unchanged employees are counted above without creating individual no-op records.</p>
+                <div class="table-responsive"><table class="table table-hover align-middle">
+                    <thead><tr><th>Employee number</th><th>Status</th><th>Result</th><th>Details</th></tr></thead>
+                    <tbody id="executionEmployees"></tbody>
+                </table></div>
+            </div>
+            <div class="modal-footer"><button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Close</button></div>
+        </div>
+    </div>
+</div>
 
 <div class="modal fade" id="activityDetailModal" tabindex="-1" aria-labelledby="activityDetailModalLabel"
     aria-hidden="true">
@@ -469,6 +522,10 @@
                     <h3 class="h6 fw-bold mb-3">Integration result</h3>
                     <div class="detail-message" id="detailMessage"></div>
                 </section>
+                <section class="modal-section">
+                    <h3 class="h6 fw-bold mb-3">Step outcomes</h3>
+                    <div id="detailSteps"></div>
+                </section>
             </div>
             <div class="modal-footer"><button type="button" class="btn btn-outline-secondary"
                     data-bs-dismiss="modal">Close</button></div>
@@ -483,7 +540,7 @@
             <div class="modal-header">
                 <div>
                     <div class="page-kicker mb-1">Troubleshooting detail</div>
-                    <h2 class="modal-title fs-5" id="updateDetailModalLabel">Employee update activity</h2>
+                    <h2 class="modal-title fs-5" id="updateDetailModalLabel">SAP Concur employee activity</h2>
                 </div>
                 <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
             </div>
@@ -605,15 +662,75 @@
 <script src="https://cdn.datatables.net/v/bs5/dt-3.1.2/datatables.min.js"></script>
 <script>
     $(function () {
+        $('#paycorExecutionTable, #sapExecutionTable').DataTable({
+            order: [[0, 'desc']], pageLength: 10,
+            layout: { topStart: { pageLength: {} }, topEnd: { search: { placeholder: 'Search executions' } }, bottomStart: 'info', bottomEnd: 'paging' },
+            language: { emptyTable: 'No Employee executions have been recorded yet.', search: '' }
+        });
+        $('.view-execution').on('click', function () {
+            const button = $(this);
+            const employees = JSON.parse(button.attr('data-employees') || '[]');
+            $('#executionTime').text(button.attr('data-created'));
+            $('#executionAction').text(button.attr('data-action'));
+            $('#executionStatus').text(button.attr('data-status'));
+            $('#executionSummary').text(button.attr('data-summary'));
+            const body = $('#executionEmployees').empty();
+            employees.forEach((employee, index) => {
+                const row = $('<tr>');
+                const number = employee.paycorEmployeeNumber || employee.employee_number || 'Unknown';
+                $('<td>').text(number).appendTo(row);
+                $('<td>').text(employee.status || employee.action || 'Unknown').appendTo(row);
+                $('<td>').text(employee.message || employee.reason || employee.error || '').appendTo(row);
+                const detailButton = $('<button type="button" class="btn btn-sm btn-outline-secondary">View details</button>');
+                const detailRow = $('<tr>').addClass('d-none');
+                const detailId = 'execution-employee-detail-' + index;
+                detailButton.attr({ 'aria-expanded': 'false', 'aria-controls': detailId });
+                const section = $('<section>').addClass('modal-section mt-0 pt-0 border-0').attr('id', detailId);
+                $('<h3>').addClass('h6 fw-bold').text('Employee ' + number).appendTo(section);
+                const fields = $('<div>').addClass('row g-3 mb-3').appendTo(section);
+                const employeeId = $('<div>').addClass('col-sm-6').appendTo(fields);
+                $('<div>').addClass('detail-label').text('Employee ID').appendTo(employeeId);
+                $('<div>').text(employee.paycorEmployeeId || employee.steps?.[0]?.employeeId || 'N/A').appendTo(employeeId);
+                const maconomyNumber = $('<div>').addClass('col-sm-6').appendTo(fields);
+                $('<div>').addClass('detail-label').text('Maconomy employee').appendTo(maconomyNumber);
+                $('<div>').text(employee.maconomyEmployeeNumber || employee.steps?.[0]?.maconomyNumber || 'N/A').appendTo(maconomyNumber);
+                $('<div>').addClass('detail-message').text(employee.message || employee.reason || employee.error || '').appendTo(section);
+                $('<h4>').addClass('h6 fw-bold mt-3').text('Step outcomes').appendTo(section);
+                const steps = $('<div>').appendTo(section);
+                (employee.steps || []).forEach(step => {
+                    const item = $('<div>').addClass('mb-3');
+                    $('<div>').addClass('fw-semibold').text(step.step + ' — ' + step.status).appendTo(item);
+                    const metadata = [step.time, 'Legal entity: ' + step.legalEntity,
+                        step.mappingId ? 'Mapping: ' + step.mappingId : '',
+                        step.sapUserId ? 'SAP Concur ID: ' + step.sapUserId : '',
+                        step.oldVersion || step.newVersion ? 'Version: ' + (step.oldVersion || '-') + ' → ' + (step.newVersion || '-') : '',
+                        'Endpoint: ' + step.baseUrl].filter(Boolean).join(' · ');
+                    $('<div>').addClass('small text-secondary').text(metadata).appendTo(item);
+                    $('<div>').addClass('detail-message mt-1').text(step.message).appendTo(item);
+                    item.appendTo(steps);
+                });
+                $('<td>').attr('colspan', 4).append(section).appendTo(detailRow);
+                detailButton.on('click', function () {
+                    const opening = detailRow.hasClass('d-none');
+                    body.find('tr.execution-employee-detail').addClass('d-none');
+                    body.find('button[aria-controls^="execution-employee-detail-"]').attr('aria-expanded', 'false');
+                    detailRow.toggleClass('d-none', !opening);
+                    detailButton.attr('aria-expanded', String(opening));
+                });
+                $('<td>').append(detailButton).appendTo(row);
+                row.appendTo(body);
+                detailRow.addClass('execution-employee-detail').appendTo(body);
+            });
+        });
         $('#paycorActivityTable').DataTable({
             order: [[0, 'desc']], pageLength: 10,
-            layout: { topStart: { pageLength: {} }, topEnd: { search: { placeholder: 'Search employee activity' } }, bottomStart: 'info', bottomEnd: 'paging' },
+            layout: { topStart: { pageLength: {} }, topEnd: { search: { placeholder: 'Search Paycor employees' } }, bottomStart: 'info', bottomEnd: 'paging' },
             language: { emptyTable: 'No Paycor employee activity has been logged yet.', search: '' }
         });
         $('#updatesActivityTable').DataTable({
             order: [[0, 'desc']], pageLength: 10,
-            layout: { topStart: { pageLength: {} }, topEnd: { search: { placeholder: 'Search employee updates' } }, bottomStart: 'info', bottomEnd: 'paging' },
-            language: { emptyTable: 'No employee updates have been logged yet.', search: '' }
+            layout: { topStart: { pageLength: {} }, topEnd: { search: { placeholder: 'Search SAP employees' } }, bottomStart: 'info', bottomEnd: 'paging' },
+            language: { emptyTable: 'No SAP Concur employee activity has been logged yet.', search: '' }
         });
         $('button[data-bs-toggle="tab"]').on('shown.bs.tab', function () {
             $.fn.dataTable.tables({ visible: true, api: true }).columns.adjust();
@@ -631,6 +748,15 @@
             $('#detailMappingId').text(button.attr('data-mapping-id'));
             $('#detailBaseUrl').text(button.attr('data-base-url'));
             $('#detailMessage').text(button.attr('data-message'));
+            const steps = JSON.parse(button.attr('data-steps') || '[]');
+            const container = $('#detailSteps').empty();
+            steps.forEach(step => {
+                const entry = $('<div>').addClass('mb-3');
+                $('<div>').addClass('fw-semibold').text(step.step + ' — ' + step.status).appendTo(entry);
+                $('<div>').addClass('small text-secondary').text(step.time + ' · ' + step.action).appendTo(entry);
+                $('<div>').addClass('detail-message mt-1').text(step.message).appendTo(entry);
+                entry.appendTo(container);
+            });
         });
         $('#updatesActivityTable').on('click', '.view-update-detail', function () {
             const button = $(this);

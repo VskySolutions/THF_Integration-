@@ -29,6 +29,7 @@ from app.features.maconomy_caseware_cloud_intergration.models import (
     MaconomyCasewareRequestLog,
 )
 from app.features.paycor_integration.models import (
+    EmployeeSyncExecution,
     PaycorIntegrationLog,
     PaycorTimesheetIntegrationLog,
 )
@@ -88,6 +89,7 @@ from app.features.xcm_cch_client_scoped_integration.models import (
     XCMCCHClientScopedRunLog,
 )
 from app.web.templating import templates
+from app.web.employee_activity import employee_activity_summaries
 
 router = APIRouter(tags=["dashboard"])
 
@@ -1675,30 +1677,139 @@ async def integration_logs(
         )
 
     if integration.identifier_unique_name == IntegrationServiceIdentifier.PAYCOR_SYNC_EMPLOYEES.value:
+        all_runs = []
+        for source in ("PAYCOR_MACONOMY", "SAP_CONCUR"):
+            execution_result = await session.scalars(
+                select(EmployeeSyncExecution)
+                .where(EmployeeSyncExecution.source == source)
+                .order_by(EmployeeSyncExecution.started_at.desc())
+                .limit(1000)
+            )
+            all_runs.extend(execution_result.all())
+        run_ids = [run.id for run in all_runs]
+        run_logs = (
+            list((await session.scalars(
+                select(PaycorIntegrationLog)
+                .options(selectinload(PaycorIntegrationLog.employee_mapping_log))
+                .where(PaycorIntegrationLog.run_id.in_(run_ids))
+                .order_by(PaycorIntegrationLog.created_on_utc)
+            )).all()) if run_ids else []
+        )
+        logs_by_run: dict[uuid.UUID, list[PaycorIntegrationLog]] = {}
+        for log in run_logs:
+            logs_by_run.setdefault(log.run_id, []).append(log)
+        sap_step_logs = (
+            list((await session.scalars(
+                select(EmployeeSyncLog)
+                .where(EmployeeSyncLog.run_id.in_(run_ids))
+                .order_by(EmployeeSyncLog.created_at)
+            )).all()) if run_ids else []
+        )
+        sap_logs_by_run: dict[uuid.UUID, list[EmployeeSyncLog]] = {}
+        for log in sap_step_logs:
+            sap_logs_by_run.setdefault(log.run_id, []).append(log)
+        for run in all_runs:
+            rows = [dict(row) for row in run.employee_results or []]
+            for row in rows:
+                number = row.get("paycorEmployeeNumber") or row.get("employee_number")
+                source_run_id = (
+                    uuid.UUID(row["parentRunId"])
+                    if row.get("parentRunId") else run.id
+                )
+                employee_logs = [
+                    log for log in logs_by_run.get(source_run_id, [])
+                    if number is not None
+                    and str(log.paycor_employee_number) == str(number)
+                    and ((log.destination or "PAYCOR_MACONOMY") == run.source)
+                ]
+                row["steps"] = [
+                    {
+                        "step": log.step or "employee",
+                        "status": log.status.value,
+                        "message": log.message or "",
+                        "time": log.created_on_utc.strftime("%d %b %Y, %H:%M:%S UTC"),
+                        "employeeId": str(log.paycor_employee_id),
+                        "mappingId": str(log.paycor_employee_mapping_log_id or ""),
+                        "maconomyNumber": (
+                            log.employee_mapping_log.maconomy_employee_number
+                            if log.employee_mapping_log else ""
+                        ),
+                        "legalEntity": log.instance,
+                        "baseUrl": log.base_url,
+                    }
+                    for log in employee_logs
+                ]
+                if run.source == "SAP_CONCUR" and not row["steps"]:
+                    sap_employee_logs = [
+                        log for log in sap_logs_by_run.get(run.id, [])
+                        if log.maconomy_employee_number == number
+                    ]
+                    row["steps"] = [
+                        {
+                            "step": "sap_user",
+                            "status": log.status,
+                            "message": log.message or "",
+                            "time": log.created_at.strftime("%d %b %Y, %H:%M:%S UTC"),
+                            "employeeId": "",
+                            "mappingId": "",
+                            "maconomyNumber": log.maconomy_employee_number,
+                            "legalEntity": "—",
+                            "baseUrl": "SAP Concur",
+                            "oldVersion": log.old_version,
+                            "newVersion": log.new_version,
+                            "sapUserId": log.sap_concur_user_id,
+                        }
+                        for log in sap_employee_logs
+                    ]
+                    if sap_employee_logs:
+                        row["message"] = sap_employee_logs[-1].message
+            run.display_results = rows
+        paycor_runs = [run for run in all_runs if run.source == "PAYCOR_MACONOMY"][:1000]
+        sap_runs = [run for run in all_runs if run.source == "SAP_CONCUR"][:1000]
         print("Paycor Logs","*"*50)
         log_result = await session.execute(
             select(PaycorIntegrationLog)
+            .where(PaycorIntegrationLog.run_id.is_(None))
             .options(
                 selectinload(PaycorIntegrationLog.employee_mapping_log)
             )
             .order_by(PaycorIntegrationLog.created_on_utc.desc())
             .limit(1000)
         )
-        activity_logs = list(log_result.scalars().all())
-        successful_logs = sum(
-            log.status.value == "SUCCESS" for log in activity_logs
-        )
-        total_logs = len(activity_logs)
-        print("*"*50)
-        print(total_logs)
-        print("*"*50)
+        raw_activity_logs = list(log_result.scalars().all())
+        attempt_ids = {
+            log.attempt_id for log in raw_activity_logs if log.attempt_id is not None
+        }
+        if attempt_ids:
+            complete_attempts = await session.execute(
+                select(PaycorIntegrationLog)
+                .options(selectinload(PaycorIntegrationLog.employee_mapping_log))
+                .where(PaycorIntegrationLog.attempt_id.in_(attempt_ids))
+            )
+            raw_activity_logs = list({
+                log.id: log for log in (
+                    *raw_activity_logs, *complete_attempts.scalars().all()
+                )
+            }.values())
 
         update_log_result = await session.execute(
             select(EmployeeSyncLog)
+            .where(EmployeeSyncLog.run_id.is_(None))
             .order_by(EmployeeSyncLog.created_at.desc())
             .limit(1000)
         )
-        update_logs = list(update_log_result.scalars().all())
+        activity_logs, update_logs = employee_activity_summaries(
+            raw_activity_logs,
+            list(update_log_result.scalars().all()),
+            str(get_settings().sap_concur_api_base_url),
+        )
+        successful_logs = sum(
+            run.status == "SUCCESS" for run in paycor_runs
+        )
+        total_logs = len(paycor_runs)
+        print("*"*50)
+        print(total_logs)
+        print("*"*50)
 
         return templates.TemplateResponse(
             request=request,
@@ -1709,6 +1820,8 @@ async def integration_logs(
                 "integration": integration,
                 "activity_logs": activity_logs,
                 "update_logs": update_logs,
+                "paycor_runs": paycor_runs,
+                "sap_runs": sap_runs,
                 "metrics": {
                     "total_activity": total_logs,
                     "success_rate": (
@@ -1717,15 +1830,13 @@ async def integration_logs(
                         else 0
                     ),
                     "created": sum(
-                        log.action.value == "CREATE"
-                        for log in activity_logs
+                        run.succeeded for run in paycor_runs if run.action == "CREATE"
                     ),
                     "failed": sum(
-                        log.status.value == "FAILED"
-                        for log in activity_logs
+                        run.failed for run in paycor_runs
                     ),
                     "latest_activity": (
-                        activity_logs[0] if activity_logs else None
+                        paycor_runs[0] if paycor_runs else None
                     ),
                 },
                 "flash_message": flash_message,

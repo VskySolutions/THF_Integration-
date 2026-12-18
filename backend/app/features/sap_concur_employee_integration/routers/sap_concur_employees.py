@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
+from app.features.paycor_integration.services.employee_execution_service import run_employee_execution
 from app.features.auth.dependencies import require_api_key
 from app.features.sap_concur_employee_integration.services import (
     MaconomyEmployeeService,
@@ -71,6 +72,13 @@ async def run_employee_sync_cycle(
     3. Perform creation, version-controlled update, adoption, or skip.
     4. Log every action and error into `employee_sync_log`.
     """
+    return await run_employee_execution(
+        db, source="SAP_CONCUR", action="UPDATE",
+        operation=lambda: _run_employee_sync_cycle(db),
+    )
+
+
+async def _run_employee_sync_cycle(db: AsyncSession) -> dict[str, Any]:
     try:
         employees = await MaconomyEmployeeService().get_all_employees()
     except Exception as exc:

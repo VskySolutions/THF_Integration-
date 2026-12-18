@@ -23,6 +23,7 @@ from app.features.paycor_integration.services.paycor_employee_sync_service impor
     PaycorEmployeeSyncService,
     PaycorEmployeeSyncServiceError,
 )
+from app.features.paycor_integration.services.employee_execution_service import run_employee_execution
 
 
 LOGGER = logging.getLogger(__name__)
@@ -61,14 +62,11 @@ async def update_employee_with_maconomy(
     """Update one Maconomy employee using Paycor data."""
 
     try:
-        return await (
-            PaycorEmployeeSyncService()
-            .update_employee_by_number(
-                session,
-                paycor_employee_number=(
-                    paycor_employee_number
-                ),
-            )
+        return await run_employee_execution(
+            session, source="PAYCOR_MACONOMY", action="UPDATE",
+            operation=lambda: PaycorEmployeeSyncService().update_employee_by_number(
+                session, paycor_employee_number=paycor_employee_number,
+            ),
         )
 
     except PaycorEmployeeSyncServiceError as exc:
@@ -101,11 +99,9 @@ async def sync_updated_employees_with_maconomy(
     """Update all eligible mapped Maconomy employees."""
 
     try:
-        return await (
-            PaycorEmployeeSyncService()
-            .sync_updated_employees(
-                session
-            )
+        return await run_employee_execution(
+            session, source="PAYCOR_MACONOMY", action="UPDATE",
+            operation=lambda: PaycorEmployeeSyncService().sync_updated_employees(session),
         )
 
     except PaycorEmployeeSyncServiceError as exc:

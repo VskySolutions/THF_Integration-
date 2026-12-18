@@ -87,6 +87,8 @@ class EmployeeSyncLog(Base):
         default=uuid.uuid4,
         server_default=text("gen_random_uuid()"),
     )
+    attempt_id = Column(UUID(as_uuid=True), nullable=True)
+    run_id = Column(UUID(as_uuid=True), nullable=True, index=True)
     tracking_id = Column(
         UUID(as_uuid=True),
         ForeignKey("employee_sync_tracking.id", ondelete="SET NULL"),
