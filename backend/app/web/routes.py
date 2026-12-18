@@ -2780,6 +2780,15 @@ def _group_expense_report_executions(
                 execution.batch_status = log.status
                 execution.batch_result = result
         else:
+            stages = details
+            if not execution.is_retry:
+                stages = {
+                    key: stage
+                    for key, stage in details.items()
+                    if key in ("expense_sheet", "expense_lines", "submission", "approval")
+                    and isinstance(stage, dict)
+                    and stage
+                }
             execution.reports.append(
                 _ExpenseReportOutcome(
                     report_id=log.report_id,
@@ -2787,7 +2796,7 @@ def _group_expense_report_executions(
                     recorded_at=recorded_at,
                     status=log.status,
                     result=result,
-                    stages=details if execution.is_retry else {},
+                    stages=stages,
                 )
             )
     return list(executions.values())
