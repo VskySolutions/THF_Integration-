@@ -80,6 +80,7 @@ from app.features.sap_concur_vendor_integration.models.integration_log import (
 from app.features.sap_concur_vendor_integration.services.integration_log_service import (
     BATCH_EMPTY_MESSAGE,
     BATCH_FETCH_FAILURE_PREFIX,
+    BATCH_NO_NEW_VENDORS_MESSAGE,
 )
 from app.features.user_activity.models import UserActivityLog
 from app.features.user_activity.services import log_activity
@@ -2956,7 +2957,7 @@ def _group_vendor_logs(
         # Vendor errors can also have missing identifiers, such as a blank code.
         message = log.message or ""
         if not (log.sap_concur_vendor_code or log.maconomy_vendor_code) and (
-            message == BATCH_EMPTY_MESSAGE
+            message in (BATCH_EMPTY_MESSAGE, BATCH_NO_NEW_VENDORS_MESSAGE)
             or message.startswith(BATCH_FETCH_FAILURE_PREFIX)
         ):
             execution.messages.append(log)

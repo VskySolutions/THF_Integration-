@@ -73,6 +73,18 @@ async def _safe_create_log(
         pass
 
 
+async def _log_no_new_vendors(session: AsyncSession, request_id: uuid.UUID) -> None:
+    await _safe_create_log(
+        session,
+        request_id=request_id,
+        mapping_id=None,
+        sap_concur_vendor_code=None,
+        maconomy_vendor_code=None,
+        status_value=VendorIntegrationStatus.SUCCESS,
+        message=integration_log_service.BATCH_NO_NEW_VENDORS_MESSAGE,
+    )
+
+
 async def _safe_create_mapping(
     session: AsyncSession,
     *,
@@ -123,15 +135,7 @@ async def sync_vendors_sap_maconomy(
     ]
 
     if not concur_vendors:
-        await _safe_create_log(
-            session,
-            request_id=request_id,
-            mapping_id=None,
-            sap_concur_vendor_code=None,
-            maconomy_vendor_code=None,
-            status_value=VendorIntegrationStatus.SKIPPED,
-            message=integration_log_service.BATCH_EMPTY_MESSAGE,
-        )
+        await _log_no_new_vendors(session, request_id)
         return {"vendors": []}
 
     vendor_results: list[dict[str, Any]] = []
@@ -176,15 +180,6 @@ async def sync_vendors_sap_maconomy(
         for sap_vendor in concur_vendors:
             vendor_code = str(sap_vendor.get("VendorCode") or "").strip()
             if vendor_code and vendor_code in existing_codes:
-                await _safe_create_log(
-                    session,
-                    request_id=request_id,
-                    mapping_id=None,
-                    sap_concur_vendor_code=vendor_code,
-                    maconomy_vendor_code=vendor_code,
-                    status_value=VendorIntegrationStatus.SKIPPED,
-                    message="Vendor already exists in Maconomy - skipped",
-                )
                 vendor_results.append(
                     {
                         "vendor_code": vendor_code,
@@ -195,6 +190,10 @@ async def sync_vendors_sap_maconomy(
                         "message": "Vendor already exists in Maconomy - skipped",
                     }
                 )
+
+        if not new_vendors:
+            await _log_no_new_vendors(session, request_id)
+            return {"vendors": vendor_results}
 
         for sap_vendor in new_vendors:
             vendor_code = str(sap_vendor.get("VendorCode") or "").strip()

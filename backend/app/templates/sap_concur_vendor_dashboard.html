@@ -194,6 +194,7 @@
                             <span class="badge rounded-pill {{ 'text-bg-warning' if execution.is_retry else 'text-bg-primary' }}">{{ execution_type }}</span>
                             {% for log in execution.messages %}
                             <div class="small mt-1">
+                                {% if log.status.value == 'SUCCESS' %}{{ outcome_badge('SUCCESS', 'Success') }}{% endif %}
                                 <span class="vendor-result">{{ log.message }}</span>
                             </div>
                             {% endfor %}
