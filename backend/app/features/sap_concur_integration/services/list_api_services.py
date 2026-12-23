@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import ValidationError
-from sqlalchemy import BigInteger, and_, asc, desc, func, literal, select, true
+from sqlalchemy import BigInteger, Date, and_, cast, func, literal, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import contains_eager, load_only
 
@@ -20,6 +20,7 @@ from app.features.sap_concur_integration.models import (
 )
 from app.features.sap_concur_integration.schemas.sap_concur import (
     ExpenseReportExecutionPage,
+    ExpenseReportExecutionPageMeta,
     ExpenseReportExecutionRecord,
     ExpenseReportListQuery,
     ExpenseReportLogRecord,
@@ -42,13 +43,13 @@ class _ExpenseReportOutcome:
 
 @dataclass
 class _ExpenseReportExecution:
+    request_id: uuid.UUID
     recorded_at: datetime
     is_retry: bool
     reports: list[_ExpenseReportOutcome] = field(default_factory=list)
     batch_status: IntegrationStatus | None = None
     batch_result: str | None = None
     retry_summary: dict[str, Any] | None = None
-    request_id: uuid.UUID | None = None
 
     @property
     def result(self) -> str:
@@ -129,7 +130,7 @@ def _expense_report_result(log: SAPConcurIntegrationLog, *, is_batch: bool) -> s
     )
 
 
-def group_expense_report_executions(
+def _group_expense_report_executions(
     logs: Iterable[SAPConcurIntegrationLog],
 ) -> list[_ExpenseReportExecution]:
     executions: dict[uuid.UUID, _ExpenseReportExecution] = {}
@@ -219,60 +220,56 @@ async def list_expense_report_executions(
 ) -> ExpenseReportExecutionPage:
     log = SAPConcurIntegrationLog
     mapping = SAPConcurExpensesheetExpenseReportMapping
+
+    # Latest Date
     latest = func.max(log.created_on_utc)
+    
+    # Group logs by request_id (Execution TD)
     matching = (
         select(log.request_id.label("execution_id"), latest.label("created_on_utc"))
         .where(log.request_id.is_not(None))
         .group_by(log.request_id)
     )
-    if query.execution_id is not None:
-        matching = matching.where(log.request_id == query.execution_id)
-    if query.created_from_utc is not None:
-        matching = matching.having(latest >= query.created_from_utc)
-    if query.created_to_utc is not None:
-        matching = matching.having(latest < query.created_to_utc)
 
-    log_filters = []
-    if query.report_id is not None:
-        log_filters.append(log.report_id == query.report_id)
-    if query.log_status is not None:
-        log_filters.extend(
-            (log.report_id != _NO_REPORT_ID, log.status == query.log_status)
+    # If parameter created_on_utc is provided, filter the executions by that date
+    if query.created_on_utc is not None:
+        matching = matching.having(
+            cast(func.timezone("UTC", latest), Date) == query.created_on_utc
         )
-    if log_filters:
+
+    # If parameter report_id or log_status is provided, filter the executions by that report_id or log_status
+    filter_reports = query.report_id is not None or query.log_status is not None
+    if filter_reports:
+        log_filters = [log.report_id != _NO_REPORT_ID]
+        if query.report_id is not None:
+            log_filters.append(log.report_id == query.report_id)
+        if query.log_status is not None:
+            log_filters.append(log.status == query.log_status)
         matching = matching.having(func.bool_or(and_(*log_filters)))
 
+    # CTE for matching executions
     matched = matching.cte("matching_expense_executions")
-    direction = asc if query.sort_order == "asc" else desc
-    sort_columns = [query.sort_by]
-    if query.sort_by != "execution_id":
-        sort_columns.append("execution_id")
+
+    # Pagination
+    # Pagination formula: OFFSET = (page_no - 1) * page_count
     page = (
         select(matched)
-        .order_by(*(direction(matched.c[name]) for name in sort_columns))
+        .order_by(matched.c.created_on_utc.desc(), matched.c.execution_id.desc())
         .limit(query.page_count)
         .offset(literal((query.page_no - 1) * query.page_count, type_=BigInteger()))
         .subquery()
     )
-    count = select(func.count().label("total_records")).select_from(matched).subquery()
-    page_rows = (
-        await session.execute(
-            select(page.c.execution_id, count.c.total_records)
-            .select_from(count.outerjoin(page, true()))
-            .order_by(*(direction(page.c[name]) for name in sort_columns))
-        )
-    ).all()
-    total_records = page_rows[0].total_records
-    execution_ids = [
-        row.execution_id for row in page_rows if row.execution_id is not None
-    ]
 
-    items = []
-    if execution_ids:
-        logs = await session.scalars(
-            select(log)
-            .outerjoin(log.expensesheet_expensereport_mapping)
-            .where(log.request_id.in_(execution_ids))
+    # Total count of matching executions (for pagination metadata)
+    count = select(func.count().label("out_of_records")).select_from(matched).subquery()
+
+    # Starting from count preserves the total when the requested page is empty.
+    rows = (
+        await session.execute(
+            select(log, count.c.out_of_records)
+            .select_from(count.outerjoin(page, true()))
+            .outerjoin(log, log.request_id == page.c.execution_id) # Individual logs for the executions in the page
+            .outerjoin(log.expensesheet_expensereport_mapping)  # Individual mappings for the logs
             .options(
                 load_only(
                     log.id,
@@ -295,50 +292,57 @@ async def list_expense_report_executions(
                     mapping.updated_on_utc,
                 ),
             )
-            .order_by(log.created_on_utc.desc(), log.id.desc())
-        )
-        executions = {
-            execution.request_id: execution
-            for execution in group_expense_report_executions(logs)
-        }
-        for execution_id in execution_ids:
-            execution = executions.get(execution_id)
-            if execution is None:
-                continue
-            reports = execution.reports
-            if query.log_status is not None:
-                reports = [
-                    report
-                    for report in reports
-                    if report.report_id != _NO_REPORT_ID
-                    and report.status == query.log_status
-                    and (query.report_id is None or report.report_id == query.report_id)
-                ]
-                if not reports:
-                    continue
-            retry_date_range = None
-            if execution.retry_summary is not None:
-                try:
-                    retry_date_range = ExpenseReportRetryDateRange.model_validate(
-                        execution.retry_summary
-                    )
-                except ValidationError:
-                    pass
-            items.append(
-                ExpenseReportExecutionRecord(
-                    execution_id=execution_id,
-                    created_on_utc=execution.recorded_at,
-                    trigger="manual_retry" if execution.is_retry else "scheduled_sync",
-                    result=execution.result,
-                    records=[_report_record(report) for report in reports],
-                    retry_date_range=retry_date_range,
-                )
+            # Order by
+            .order_by(
+                page.c.created_on_utc.desc(),
+                page.c.execution_id.desc(),
+                log.created_on_utc.desc(),
+                log.id.desc(),
             )
+        )
+    ).all()
+
+    executions = _group_expense_report_executions(
+        log_entry for log_entry, _ in rows if log_entry is not None
+    )
+    records = []
+    for execution in executions:
+        reports = execution.reports
+        if filter_reports:
+            reports = [
+                report
+                for report in reports
+                if report.report_id != _NO_REPORT_ID
+                and (query.report_id is None or report.report_id == query.report_id)
+                and (query.log_status is None or report.status == query.log_status)
+            ]
+
+        retry_date_range = None
+        if execution.retry_summary is not None:
+            try:
+                retry_date_range = ExpenseReportRetryDateRange.model_validate(
+                    execution.retry_summary
+                )
+            except ValidationError:
+                pass
+        records.append(
+            ExpenseReportExecutionRecord(
+                execution_id=execution.request_id,
+                created_on_utc=execution.recorded_at,
+                trigger="manual_retry" if execution.is_retry else "scheduled_sync",
+                result=execution.result,
+                records=[_report_record(report) for report in reports],
+                retry_date_range=retry_date_range,
+            )
+        )
 
     return ExpenseReportExecutionPage(
-        items=items,
-        page_no=query.page_no,
-        page_count=query.page_count,
-        total_records=total_records,
-        total_pages=(total_records + query.page_count - 1) // query.page_count,
+        meta=ExpenseReportExecutionPageMeta(
+            page_no=query.page_no,
+            page_count=query.page_count,
+            total_rows=len(records),
+            out_of_records=rows[0].out_of_records,
+        ),
+        records=records,
     )
+

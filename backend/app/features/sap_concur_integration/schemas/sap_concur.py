@@ -1,9 +1,9 @@
+import re
 from datetime import date, datetime
 from typing import Annotated, Literal, Self
 from uuid import UUID
 
 from pydantic import (
-    AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
@@ -51,31 +51,24 @@ class ExpenseReportListQuery(BaseModel):
         default=1, ge=1, le=2_147_483_647, description="One-based page number"
     )
     page_count: int = Field(default=25, ge=1, le=100, description="Executions per page")
-    sort_by: Literal["created_on_utc", "execution_id"] = "created_on_utc"
-    sort_order: Literal["asc", "desc"] = "desc"
-    execution_id: UUID | None = None
     report_id: (
         Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] | None
     ) = None
+    created_on_utc: date | None = Field(
+        default=None, description="UTC calendar date of the latest log in an execution"
+    )
     log_status: IntegrationStatus | None = Field(
         default=None, description="Return only report records with this status"
     )
-    created_from_utc: AwareDatetime | None = Field(
-        default=None, description="Inclusive lower bound"
-    )
-    created_to_utc: AwareDatetime | None = Field(
-        default=None, description="Exclusive upper bound"
-    )
 
-    @model_validator(mode="after")
-    def validate_created_range(self) -> Self:
-        if (
-            self.created_from_utc is not None
-            and self.created_to_utc is not None
-            and self.created_from_utc >= self.created_to_utc
+    @field_validator("created_on_utc", mode="before")
+    @classmethod
+    def validate_created_on_utc(cls, value: object) -> object:
+        if isinstance(value, str) and not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value
         ):
-            raise ValueError("created_from_utc must be before created_to_utc.")
-        return self
+            raise ValueError("Enter dates in YYYY-MM-DD format.")
+        return value
 
 
 class ExpenseReportMappingRecord(BaseModel):
@@ -113,9 +106,15 @@ class ExpenseReportExecutionRecord(BaseModel):
     retry_date_range: ExpenseReportRetryDateRange | None = None
 
 
-class ExpenseReportExecutionPage(BaseModel):
-    items: list[ExpenseReportExecutionRecord]
+class ExpenseReportExecutionPageMeta(BaseModel):
     page_no: int
     page_count: int
-    total_records: int
-    total_pages: int
+    total_rows: int = Field(description="Executions returned on this page")
+    out_of_records: int = Field(
+        description="Executions matching the query across all pages"
+    )
+
+
+class ExpenseReportExecutionPage(BaseModel):
+    meta: ExpenseReportExecutionPageMeta
+    records: list[ExpenseReportExecutionRecord]
