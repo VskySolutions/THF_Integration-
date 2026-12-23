@@ -1,7 +1,7 @@
 import uuid
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.features.sap_concur_integration.constants import (
     IntegrationAction,
@@ -16,6 +16,8 @@ from app.features.integration_services import (
 )
 from app.features.sap_concur_integration.services.sap_concur_service import SAPConcurService
 from app.features.sap_concur_integration.schemas.sap_concur import (
+    ExpenseReportExecutionPage,
+    ExpenseReportListQuery,
     RetryExpenseReportRequest,
 )
 from app.features.sap_concur_integration.mappers import (
@@ -28,6 +30,9 @@ from app.features.sap_concur_integration.services import (
     integration_log_service,
     retry_expense_report_service,
 )
+from app.features.sap_concur_integration.services.expense_report_history import (
+    list_expense_report_executions,
+)
 from app.features.sap_concur_integration.services.integration_status_service import (
     build_line_stage_details as _build_line_stage_details,
     build_sheet_not_created_details as _build_sheet_not_created_details,
@@ -39,7 +44,7 @@ from app.features.sap_concur_integration.services.integration_status_service imp
 
 router = APIRouter(
     prefix="/sap-concur",
-    tags=["sap-concur-integration"],
+    tags=["sap-concur-expense-integration"],
     dependencies=[Depends(require_api_key)],
 )
 DatabaseSession = Annotated[AsyncSession, Depends(get_db)]
@@ -52,6 +57,15 @@ def _new_expense_execution_id(request: Request) -> uuid.UUID:
 
 
 ExpenseExecutionId = Annotated[uuid.UUID | None, Depends(_new_expense_execution_id)]
+
+
+@router.get("/expense-reports/records", response_model=ExpenseReportExecutionPage)
+async def list_expense_report_records(
+    session: DatabaseSession,
+    query: Annotated[ExpenseReportListQuery, Query()],
+) -> ExpenseReportExecutionPage:
+    """List Expense Report executions with their logs and linked mappings."""
+    return await list_expense_report_executions(session, query)
 
 
 @router.post(
