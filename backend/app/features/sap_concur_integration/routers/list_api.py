@@ -20,5 +20,4 @@ async def list_expense_report_records(
     session: Annotated[AsyncSession, Depends(get_db)],
     query: Annotated[ExpenseReportListQuery, Query()],
 ) -> ExpenseReportExecutionPage:
-    """List expense report executions with their logs and linked mappings."""
     return await list_expense_report_executions(session, query)

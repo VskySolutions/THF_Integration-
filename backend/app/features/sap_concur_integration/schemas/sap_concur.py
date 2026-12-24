@@ -1,13 +1,12 @@
 import re
 from datetime import date, datetime
-from typing import Annotated, Literal, Self
+from typing import Literal, Self
 from uuid import UUID
 
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    StringConstraints,
     field_validator,
     model_validator,
 )
@@ -44,6 +43,7 @@ class RetryExpenseReportRequest(BaseModel):
         return self
 
 
+# List API filters and paginated execution summaries.
 class ExpenseReportListQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -51,14 +51,8 @@ class ExpenseReportListQuery(BaseModel):
         default=1, ge=1, le=2_147_483_647, description="One-based page number"
     )
     page_count: int = Field(default=25, ge=1, le=100, description="Executions per page")
-    report_id: (
-        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] | None
-    ) = None
     created_on_utc: date | None = Field(
         default=None, description="UTC calendar date of the latest log in an execution"
-    )
-    log_status: IntegrationStatus | None = Field(
-        default=None, description="Return only report records with this status"
     )
 
     @field_validator("created_on_utc", mode="before")
@@ -69,6 +63,48 @@ class ExpenseReportListQuery(BaseModel):
         ):
             raise ValueError("Enter dates in YYYY-MM-DD format.")
         return value
+
+
+class ExpenseReportExecutionSummary(BaseModel):
+    execution_id: UUID
+    created_on_utc: datetime
+    trigger: Literal["scheduled_sync", "manual_retry"]
+    total_reports_processed: int
+    total_successful: int
+    total_failed: int
+    total_skipped: int
+    total_partially_successful: int
+
+
+class ExpenseReportExecutionPageMeta(BaseModel):
+    page_no: int
+    page_count: int
+    total_rows: int = Field(description="Executions returned on this page")
+    out_of_records: int = Field(
+        description="Executions matching the query across all pages"
+    )
+
+
+class ExpenseReportExecutionPage(BaseModel):
+    meta: ExpenseReportExecutionPageMeta
+    records: list[ExpenseReportExecutionSummary]
+
+
+# Detail API pagination and response for report logs within one execution.
+class ExpenseReportDetailQuery(BaseModel):
+    page_no: int = Field(
+        default=1, ge=1, le=2_147_483_647, description="One-based page number"
+    )
+    page_count: int = Field(
+        default=50, ge=1, le=100, description="Report records per page"
+    )
+
+
+class ExpenseReportDetailPageMeta(BaseModel):
+    page_no: int
+    page_count: int
+    total_rows: int = Field(description="Report records returned on this page")
+    out_of_records: int = Field(description="Report records in the execution")
 
 
 class ExpenseReportMappingRecord(BaseModel):
@@ -102,19 +138,6 @@ class ExpenseReportExecutionRecord(BaseModel):
     created_on_utc: datetime
     trigger: Literal["scheduled_sync", "manual_retry"]
     result: str
+    meta: ExpenseReportDetailPageMeta
     records: list[ExpenseReportLogRecord]
     retry_date_range: ExpenseReportRetryDateRange | None = None
-
-
-class ExpenseReportExecutionPageMeta(BaseModel):
-    page_no: int
-    page_count: int
-    total_rows: int = Field(description="Executions returned on this page")
-    out_of_records: int = Field(
-        description="Executions matching the query across all pages"
-    )
-
-
-class ExpenseReportExecutionPage(BaseModel):
-    meta: ExpenseReportExecutionPageMeta
-    records: list[ExpenseReportExecutionRecord]

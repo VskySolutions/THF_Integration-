@@ -4,11 +4,15 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.core.config import get_settings
 from app.features.sap_concur_integration.constants import (
+    EXPENSE_RETRY_ACTIONS,
+    MISSING_EXPENSE_REPORT_ID_MESSAGE,
+    NO_EXPENSE_REPORT_ID,
     IntegrationAction,
     IntegrationStatus,
     ProcessingStage,
@@ -17,6 +21,28 @@ from app.features.sap_concur_integration.constants import (
 from app.features.sap_concur_integration.models.integration_log import (
     SAPConcurIntegrationLog,
 )
+
+
+def is_expense_execution_log() -> ColumnElement[bool]:
+    log = SAPConcurIntegrationLog
+    # Scheduled fetch outcomes and manual retry summaries describe the execution.
+    return and_(
+        log.report_id == NO_EXPENSE_REPORT_ID,
+        func.coalesce(
+            or_(
+                and_(
+                    log.action == IntegrationAction.CREATE,
+                    log.processing_stage == ProcessingStage.REPORT_FETCH,
+                    log.message.is_distinct_from(MISSING_EXPENSE_REPORT_ID_MESSAGE),
+                ),
+                and_(
+                    log.action.in_(EXPENSE_RETRY_ACTIONS),
+                    func.jsonb_typeof(log.details["retry_execution"]) == "object",
+                ),
+            ),
+            False,
+        ),
+    )
 
 
 @dataclass

@@ -1,257 +1,60 @@
-import uuid
-from collections.abc import Iterable
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
-from typing import Any
+from datetime import UTC
 
-from pydantic import ValidationError
-from sqlalchemy import BigInteger, Date, and_, cast, func, literal, select, true
+from sqlalchemy import BigInteger, Date, cast, func, literal, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import contains_eager, load_only
 
 from app.features.sap_concur_integration.constants import (
-    IntegrationAction,
+    EXPENSE_RETRY_ACTIONS,
     IntegrationStatus,
-    ProcessingStage,
 )
-from app.features.sap_concur_integration.models import (
-    SAPConcurExpensesheetExpenseReportMapping,
-    SAPConcurIntegrationLog,
-)
+from app.features.sap_concur_integration.models import SAPConcurIntegrationLog
 from app.features.sap_concur_integration.schemas.sap_concur import (
     ExpenseReportExecutionPage,
     ExpenseReportExecutionPageMeta,
-    ExpenseReportExecutionRecord,
+    ExpenseReportExecutionSummary,
     ExpenseReportListQuery,
-    ExpenseReportLogRecord,
-    ExpenseReportMappingRecord,
-    ExpenseReportRetryDateRange,
 )
-
-
-_NO_REPORT_ID = "N/A"
-
-
-@dataclass(frozen=True)
-class _ExpenseReportOutcome:
-    log: SAPConcurIntegrationLog
-    report_id: str
-    recorded_at: datetime
-    status: IntegrationStatus
-    result: str
-
-
-@dataclass
-class _ExpenseReportExecution:
-    request_id: uuid.UUID
-    recorded_at: datetime
-    is_retry: bool
-    reports: list[_ExpenseReportOutcome] = field(default_factory=list)
-    batch_status: IntegrationStatus | None = None
-    batch_result: str | None = None
-    retry_summary: dict[str, Any] | None = None
-
-    @property
-    def result(self) -> str:
-        if self.batch_result is not None:
-            return self.batch_result
-        if self.is_retry and len(self.reports) == 1:
-            return self.reports[0].result
-        count = len(self.reports)
-        label = "report" if count == 1 else "reports"
-        return f"{count} expense {label} recorded."
-
-
-_EXPENSE_FAILURE_RESULTS = {
-    ProcessingStage.REPORT_FETCH: "Expense report retrieval failed.",
-    ProcessingStage.EXPENSE_SHEET_CREATION: "Expense sheet creation failed.",
-    ProcessingStage.EXPENSE_LINE_CREATION: "Expense line processing failed.",
-    ProcessingStage.SUBMISSION: "Expense sheet submission failed.",
-    ProcessingStage.APPROVAL: "Expense sheet approval failed.",
-}
-_EXPENSE_ALREADY_EXISTS_RESULT = (
-    "Skipped because the expense report already exists in Maconomy."
+from app.features.sap_concur_integration.services.integration_log_service import (
+    is_expense_execution_log,
 )
-_EXPENSE_MESSAGE_PREFIXES = (
-    ("Failed to fetch Maconomy employees:", "Maconomy employee lookup failed."),
-    (
-        "Failed to fetch Maconomy expense sheets:",
-        "Maconomy expense sheet lookup failed.",
-    ),
-    (
-        "SAP Concur report in sync window is missing a report ID",
-        "A Concur report was missing its report ID.",
-    ),
-    (
-        "No matching Maconomy employee found",
-        "No matching employee was found in Maconomy.",
-    ),
-    (
-        "No SAP Concur expense report found",
-        "The report was not found among eligible SAP Concur reports.",
-    ),
-    ("SAP Concur report not found", "The report was not found in SAP Concur."),
-    (
-        "Expense sheet already exists in Maconomy",
-        _EXPENSE_ALREADY_EXISTS_RESULT,
-    ),
-)
-
-
-def _expense_report_known_result(
-    status: str, message: str, processing_stage: str | None
-) -> str | None:
-    if (
-        status == IntegrationStatus.SKIPPED
-        and processing_stage == ProcessingStage.COMPLETED
-    ):
-        return _EXPENSE_ALREADY_EXISTS_RESULT
-    for prefix, result in _EXPENSE_MESSAGE_PREFIXES:
-        if message.startswith(prefix):
-            return result
-    return None
-
-
-def _expense_report_result(log: SAPConcurIntegrationLog, *, is_batch: bool) -> str:
-    if log.status == IntegrationStatus.SUCCESS:
-        return "Expense report synchronized."
-    if is_batch and log.status == IntegrationStatus.SKIPPED:
-        return "No expense reports found in the sync window."
-
-    known_result = _expense_report_known_result(
-        log.status, log.message or "", log.processing_stage
-    )
-    if known_result is not None:
-        return known_result
-    if log.status == IntegrationStatus.SKIPPED:
-        return "Expense report skipped."
-    return _EXPENSE_FAILURE_RESULTS.get(
-        log.processing_stage, "Expense report processing failed."
-    )
-
-
-def _group_expense_report_executions(
-    logs: Iterable[SAPConcurIntegrationLog],
-) -> list[_ExpenseReportExecution]:
-    executions: dict[uuid.UUID, _ExpenseReportExecution] = {}
-    for log in logs:
-        if log.request_id is None:
-            continue
-        recorded_at = log.created_on_utc.astimezone(UTC)
-        execution = executions.get(log.request_id)
-        if execution is None:
-            execution = _ExpenseReportExecution(
-                recorded_at=recorded_at,
-                is_retry=log.action
-                in (
-                    IntegrationAction.RETRY_CREATE,
-                    IntegrationAction.RETRY,
-                ),
-                request_id=log.request_id,
-            )
-            executions[log.request_id] = execution
-
-        details = log.details if isinstance(log.details, dict) else {}
-        retry_summary = details.get("retry_execution")
-        if (
-            execution.is_retry
-            and log.report_id == _NO_REPORT_ID
-            and isinstance(retry_summary, dict)
-        ):
-            execution.retry_summary = retry_summary
-            execution.batch_status = log.status
-            execution.batch_result = log.message
-            continue
-
-        is_batch = (
-            log.action == IntegrationAction.CREATE
-            and log.report_id == _NO_REPORT_ID
-            and log.processing_stage == ProcessingStage.REPORT_FETCH
-        )
-        result = _expense_report_result(log, is_batch=is_batch)
-        if is_batch:
-            if execution.batch_status is None or log.status == IntegrationStatus.FAILED:
-                execution.batch_status = log.status
-                execution.batch_result = result
-        else:
-            execution.reports.append(
-                _ExpenseReportOutcome(
-                    log=log,
-                    report_id=log.report_id,
-                    recorded_at=recorded_at,
-                    status=log.status,
-                    result=result,
-                )
-            )
-    return list(executions.values())
-
-
-def _report_record(report: _ExpenseReportOutcome) -> ExpenseReportLogRecord:
-    log = report.log
-    mapping = log.expensesheet_expensereport_mapping
-    return ExpenseReportLogRecord(
-        log_id=log.id,
-        report_id=report.report_id,
-        action=log.action,
-        status=report.status,
-        processing_stage=log.processing_stage,
-        created_on_utc=report.recorded_at,
-        result=report.result,
-        mapping=ExpenseReportMappingRecord(
-            mapping_id=mapping.id,
-            report_id=mapping.sap_concur_expensereport_id,
-            maconomy_expense_sheet_no=mapping.maconomy_expensesheet_no,
-            submitted=mapping.submitted,
-            approved=mapping.approved,
-            created_on_utc=mapping.created_on_utc.astimezone(UTC),
-            updated_on_utc=(
-                mapping.updated_on_utc.astimezone(UTC)
-                if mapping.updated_on_utc
-                else None
-            ),
-        )
-        if mapping is not None
-        else None,
-    )
 
 
 async def list_expense_report_executions(
     session: AsyncSession, query: ExpenseReportListQuery
 ) -> ExpenseReportExecutionPage:
     log = SAPConcurIntegrationLog
-    mapping = SAPConcurExpensesheetExpenseReportMapping
-
-    # Latest Date
     latest = func.max(log.created_on_utc)
-    
-    # Group logs by request_id (Execution TD)
+
+    # Count report outcomes across the whole execution, excluding batch logs.
+    is_report = ~is_expense_execution_log()
     matching = (
-        select(log.request_id.label("execution_id"), latest.label("created_on_utc"))
+        select(
+            log.request_id.label("execution_id"),
+            latest.label("created_on_utc"),
+            func.count().filter(is_report).label("total_reports_processed"),
+            func.count()
+            .filter(is_report, log.status == IntegrationStatus.SUCCESS)
+            .label("total_successful"),
+            func.count()
+            .filter(is_report, log.status == IntegrationStatus.FAILED)
+            .label("total_failed"),
+            func.count()
+            .filter(is_report, log.status == IntegrationStatus.SKIPPED)
+            .label("total_skipped"),
+            func.count()
+            .filter(is_report, log.status == IntegrationStatus.PARTIALLY_SUCCESS)
+            .label("total_partially_successful"),
+        )
         .where(log.request_id.is_not(None))
         .group_by(log.request_id)
     )
 
-    # If parameter created_on_utc is provided, filter the executions by that date
     if query.created_on_utc is not None:
         matching = matching.having(
             cast(func.timezone("UTC", latest), Date) == query.created_on_utc
         )
 
-    # If parameter report_id or log_status is provided, filter the executions by that report_id or log_status
-    filter_reports = query.report_id is not None or query.log_status is not None
-    if filter_reports:
-        log_filters = [log.report_id != _NO_REPORT_ID]
-        if query.report_id is not None:
-            log_filters.append(log.report_id == query.report_id)
-        if query.log_status is not None:
-            log_filters.append(log.status == query.log_status)
-        matching = matching.having(func.bool_or(and_(*log_filters)))
-
-    # CTE for matching executions
     matched = matching.cte("matching_expense_executions")
-
-    # Pagination
-    # Pagination formula: OFFSET = (page_no - 1) * page_count
     page = (
         select(matched)
         .order_by(matched.c.created_on_utc.desc(), matched.c.execution_id.desc())
@@ -259,83 +62,44 @@ async def list_expense_report_executions(
         .offset(literal((query.page_no - 1) * query.page_count, type_=BigInteger()))
         .subquery()
     )
-
-    # Total count of matching executions (for pagination metadata)
     count = select(func.count().label("out_of_records")).select_from(matched).subquery()
 
-    # Starting from count preserves the total when the requested page is empty.
+    # Use the same newest log as detail to identify the execution trigger.
+    latest_action = (
+        select(log.action)
+        .where(log.request_id == page.c.execution_id)
+        .order_by(log.created_on_utc.desc(), log.id.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
+
+    # Start from the count so empty pages retain the number of matching executions.
     rows = (
         await session.execute(
-            select(log, count.c.out_of_records)
+            select(page, latest_action.label("latest_action"), count.c.out_of_records)
             .select_from(count.outerjoin(page, true()))
-            .outerjoin(log, log.request_id == page.c.execution_id) # Individual logs for the executions in the page
-            .outerjoin(log.expensesheet_expensereport_mapping)  # Individual mappings for the logs
-            .options(
-                load_only(
-                    log.id,
-                    log.request_id,
-                    log.report_id,
-                    log.action,
-                    log.status,
-                    log.processing_stage,
-                    log.created_on_utc,
-                    log.message,
-                    log.details,
-                ),
-                contains_eager(log.expensesheet_expensereport_mapping).load_only(
-                    mapping.id,
-                    mapping.sap_concur_expensereport_id,
-                    mapping.maconomy_expensesheet_no,
-                    mapping.submitted,
-                    mapping.approved,
-                    mapping.created_on_utc,
-                    mapping.updated_on_utc,
-                ),
-            )
-            # Order by
-            .order_by(
-                page.c.created_on_utc.desc(),
-                page.c.execution_id.desc(),
-                log.created_on_utc.desc(),
-                log.id.desc(),
-            )
+            .order_by(page.c.created_on_utc.desc(), page.c.execution_id.desc())
         )
     ).all()
 
-    executions = _group_expense_report_executions(
-        log_entry for log_entry, _ in rows if log_entry is not None
-    )
-    records = []
-    for execution in executions:
-        reports = execution.reports
-        if filter_reports:
-            reports = [
-                report
-                for report in reports
-                if report.report_id != _NO_REPORT_ID
-                and (query.report_id is None or report.report_id == query.report_id)
-                and (query.log_status is None or report.status == query.log_status)
-            ]
-
-        retry_date_range = None
-        if execution.retry_summary is not None:
-            try:
-                retry_date_range = ExpenseReportRetryDateRange.model_validate(
-                    execution.retry_summary
-                )
-            except ValidationError:
-                pass
-        records.append(
-            ExpenseReportExecutionRecord(
-                execution_id=execution.request_id,
-                created_on_utc=execution.recorded_at,
-                trigger="manual_retry" if execution.is_retry else "scheduled_sync",
-                result=execution.result,
-                records=[_report_record(report) for report in reports],
-                retry_date_range=retry_date_range,
-            )
+    records = [
+        ExpenseReportExecutionSummary(
+            execution_id=row.execution_id,
+            created_on_utc=row.created_on_utc.astimezone(UTC),
+            trigger=(
+                "manual_retry"
+                if row.latest_action in EXPENSE_RETRY_ACTIONS
+                else "scheduled_sync"
+            ),
+            total_reports_processed=row.total_reports_processed,
+            total_successful=row.total_successful,
+            total_failed=row.total_failed,
+            total_skipped=row.total_skipped,
+            total_partially_successful=row.total_partially_successful,
         )
-
+        for row in rows
+        if row.execution_id is not None
+    ]
     return ExpenseReportExecutionPage(
         meta=ExpenseReportExecutionPageMeta(
             page_no=query.page_no,
@@ -345,4 +109,3 @@ async def list_expense_report_executions(
         ),
         records=records,
     )
-

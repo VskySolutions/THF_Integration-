@@ -23,3 +23,10 @@ class ProcessingStage(str, Enum):
     SUBMISSION = "SUBMISSION"
     APPROVAL = "APPROVAL"
     COMPLETED = "COMPLETED"
+
+
+NO_EXPENSE_REPORT_ID = "N/A"
+MISSING_EXPENSE_REPORT_ID_MESSAGE = (
+    "SAP Concur report in sync window is missing a report ID"
+)
+EXPENSE_RETRY_ACTIONS = (IntegrationAction.RETRY_CREATE, IntegrationAction.RETRY)

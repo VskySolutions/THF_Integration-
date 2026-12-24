@@ -4,6 +4,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.features.sap_concur_integration.constants import (
+    MISSING_EXPENSE_REPORT_ID_MESSAGE,
     IntegrationAction,
     IntegrationStatus,
     ProcessingStage,
@@ -20,6 +21,9 @@ from app.features.sap_concur_integration.schemas.sap_concur import (
 )
 from app.features.sap_concur_integration.mappers import (
     map_owner_to_maconomy_employee,
+)
+from app.features.sap_concur_integration.routers.expense_detail_api import (
+    router as expense_detail_api_router,
 )
 from app.features.sap_concur_integration.routers.list_api import router as list_api_router
 from app.features.sap_concur_integration.services import (
@@ -44,6 +48,7 @@ router = APIRouter(
     dependencies=[Depends(require_api_key)],
 )
 router.include_router(list_api_router)
+router.include_router(expense_detail_api_router)
 DatabaseSession = Annotated[AsyncSession, Depends(get_db)]
 
 
@@ -189,15 +194,12 @@ async def _sync_expense_reports(session: AsyncSession) -> list[dict[str, Any]]:
         expense_report_id = report.get("ID")
         expense_report_login_id = report.get("OwnerLoginID")
         if not expense_report_id:
-            missing_id_message = (
-                "SAP Concur report in sync window is missing a report ID"
-            )
             await _save_integration_log(
                 session,
                 report_id="N/A",
                 action=IntegrationAction.CREATE,
                 integration_status=IntegrationStatus.FAILED,
-                message=missing_id_message,
+                message=MISSING_EXPENSE_REPORT_ID_MESSAGE,
                 employeeemail=expense_report_login_id,
                 processing_stage=ProcessingStage.REPORT_FETCH,
             )
