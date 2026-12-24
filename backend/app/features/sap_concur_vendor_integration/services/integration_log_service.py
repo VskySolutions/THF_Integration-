@@ -1,6 +1,8 @@
 import uuid
 
+from sqlalchemy import and_, func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.core.config import get_settings
 from app.features.sap_concur_vendor_integration.models.integration_log import (
@@ -12,6 +14,20 @@ from app.features.sap_concur_vendor_integration.models.integration_log import (
 BATCH_EMPTY_MESSAGE = "No vendors fetched from concur"
 BATCH_NO_NEW_VENDORS_MESSAGE = "No new vendor found in SAP Concur to sync"
 BATCH_FETCH_FAILURE_PREFIX = "Failed to fetch vendors from SAP Concur:"
+
+
+def is_vendor_execution_log() -> ColumnElement[bool]:
+    log = SAPConcurVendorIntegrationLog
+    message = func.coalesce(log.message, "")
+    # Missing vendor codes alone do not make a log an execution summary.
+    return and_(
+        func.coalesce(log.sap_concur_vendor_code, "") == "",
+        func.coalesce(log.maconomy_vendor_code, "") == "",
+        or_(
+            message.in_((BATCH_EMPTY_MESSAGE, BATCH_NO_NEW_VENDORS_MESSAGE)),
+            message.startswith(BATCH_FETCH_FAILURE_PREFIX),
+        ),
+    )
 
 
 async def create_log(

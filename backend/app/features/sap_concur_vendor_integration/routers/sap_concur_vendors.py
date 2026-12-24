@@ -15,6 +15,12 @@ from app.features.sap_concur_vendor_integration.models.integration_log import (
     VendorIntegrationAction,
     VendorIntegrationStatus,
 )
+from app.features.sap_concur_vendor_integration.routers.list_api import (
+    router as list_api_router,
+)
+from app.features.sap_concur_vendor_integration.routers.vendor_detail_api import (
+    router as vendor_detail_api_router,
+)
 from app.features.sap_concur_vendor_integration.schemas.sap_concur_vendors import (
     RetryVendorSyncRequest,
 )
@@ -35,14 +41,13 @@ from app.features.sap_concur_vendor_integration.services.sap_concur_services imp
 router = APIRouter(
     prefix="/sap-concur-vendors",
     tags=["sap-concur-vendor-integration"],
-    dependencies=[
-        Depends(require_api_key),
-        Depends(
-            require_active_integration_service(
-                IntegrationServiceIdentifier.MACONOMY_SAP_CONCUR_VENDOR_SYNC
-            )
-        ),
-    ],
+    dependencies=[Depends(require_api_key)],
+)
+router.include_router(list_api_router)
+router.include_router(vendor_detail_api_router)
+
+_require_vendor_sync_active = require_active_integration_service(
+    IntegrationServiceIdentifier.MACONOMY_SAP_CONCUR_VENDOR_SYNC
 )
 
 DatabaseSession = Annotated[AsyncSession, Depends(get_db)]
@@ -102,7 +107,11 @@ async def _safe_create_mapping(
         return None
 
 
-@router.post("/sync-vendors-sap-maconomy", response_model=dict[str, Any])
+@router.post(
+    "/sync-vendors-sap-maconomy",
+    response_model=dict[str, Any],
+    dependencies=[Depends(_require_vendor_sync_active)],
+)
 async def sync_vendors_sap_maconomy(
     request: Request, session: DatabaseSession
 ) -> dict[str, Any]:
@@ -249,7 +258,11 @@ async def sync_vendors_sap_maconomy(
     return {"vendors": vendor_results}
 
 
-@router.post("/retry-vendor-sync", response_model=dict[str, Any])
+@router.post(
+    "/retry-vendor-sync",
+    response_model=dict[str, Any],
+    dependencies=[Depends(_require_vendor_sync_active)],
+)
 async def retry_vendor_sync(
     http_request: Request,
     session: DatabaseSession,
