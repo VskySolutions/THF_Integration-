@@ -50,6 +50,9 @@ from app.web import router as web_router
 #paycor imports 
 #from app.features.paycor_integration.routers import get_new_employees_router
 from app.features.paycor_integration.routers import paycor_router,paycor_update_router,paycor_timesheets_router
+from app.features.paycor_maconomy_user_integration.routes import (
+    router as paycor_maconomy_user_router,
+)
 from app.features.paycor_payroll_integration.routers import (
     list_api_router as paycor_payroll_list_router,
     payroll_detail_router as paycor_payroll_detail_router,
