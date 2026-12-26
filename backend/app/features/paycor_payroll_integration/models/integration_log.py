@@ -59,6 +59,12 @@ class PaycorPayrollIntegrationLog(Base):
         nullable=True,
     )
 
+    maconomy_journal_number: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        index=True,
+    )
+
     instance: Mapped[str] = mapped_column(
         Text,
         nullable=False,

@@ -1,6 +1,7 @@
 """Mappers for Paycor Payroll data to Maconomy General Journal format."""
 
 from datetime import datetime
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -9,7 +10,8 @@ from app.features.paycor_payroll_integration.constants import (
     DEFAULT_ENTITY_NAME,
     DEFAULT_TRANSACTION_TYPE,
     DEFAULT_TYPE_OF_ENTRY,
-    DEPARTMENT_TO_ENTITY_MAPPING,
+    EXCLUDED_ACCOUNT_OR_DEPT_VALUES,
+    WORK_LOCATION_MAPPING,
 )
 
 # Scheduler runs in America/New_York (e.g., 23:00 ET on 15th/last); using ET prevents UTC next-day rollover.
@@ -41,84 +43,158 @@ def format_iso_datetime(value: str | datetime | None = None) -> str:
     return str_val
 
 
-def normalize_account_number(raw_account: str | None) -> str:
-    """Normalize account number by extracting the prefix before the first dash.
+def _build_transformed_record(
+    record: dict[str, Any],
+    *,
+    account_number: str,
+    worklocation: str,
+    dept: str,
+    actual_dept_number: str,
+    stkh: str | None,
+) -> dict[str, Any]:
+    """Return a copy of the original GL record enriched with parsed routing fields."""
+    return {
+        **record,
+        "account_number": account_number,
+        "worklocation": worklocation,
+        "dept": dept,
+        "actual_dept_number": actual_dept_number,
+        "stkh": stkh,
+    }
 
-    Rules:
-      - '2019-12' -> '2019'
-      - '5071-10-100' -> '5071'
-      - '2019' (already single without dash) -> '2019' (kept as is)
-      - None or empty -> 'UNASSIGNED'
+
+def parse_account_no_dash(
+    record: dict[str, Any],
+    raw_acc: str,
+    actual_dept_number: str,
+) -> dict[str, Any]:
+    """Format 1 (e.g. 1019, 2019): no dash in accountNumber.
+
+    Keep account_number as-is and extract the last 2 digits from departmentCode
+    (e.g. 500121 -> worklocation='2', dept='1'); fallback '-' if missing or < 2 digits.
     """
-    if not raw_account or not str(raw_account).strip():
-        return "UNASSIGNED"
-    cleaned = str(raw_account).strip()
-    if "-" in cleaned:
-        return cleaned.split("-")[0].strip()
-    return cleaned
+    account_number = raw_acc[:4] if (len(raw_acc) == 6 and raw_acc.isdigit()) else raw_acc
 
+    if len(actual_dept_number) >= 2 and actual_dept_number[-2:].isdigit():
+        workloc, dept = actual_dept_number[-2], actual_dept_number[-1]
+    else:
+        workloc, dept = DEFAULT_ENTITY_NAME, DEFAULT_ENTITY_NAME
 
-def extract_department_and_entity(record: dict[str, Any]) -> tuple[str, str]:
-    """Extract department description from record and map to Maconomy Entity code.
-
-    Returns:
-        tuple[department_description, entity_code]
-        - department_description: string for Maconomy line entrytext
-        - entity_code: dimension code ("1", "2", "3", "4", "5", or "-" default)
-    """
-    raw_dept = (
-        record.get("departmentDescription")
-        or record.get("department_description")
-        or record.get("department")
-        or record.get("departmentName")
-        or record.get("departmentTitle")
+    return _build_transformed_record(
+        record,
+        account_number=account_number,
+        worklocation=workloc,
+        dept=dept,
+        actual_dept_number=actual_dept_number,
+        stkh=None,
     )
-    if not raw_dept or not str(raw_dept).strip():
-        fallback_desc = (
-            record.get("description")
-            or record.get("accountDescription")
-            or "Default"
-        )
-        return str(fallback_desc).strip(), DEFAULT_ENTITY_NAME
-
-    dept_str = str(raw_dept).strip()
-    dept_lower = dept_str.lower()
-
-    # Match department keywords to entity dimension code (e.g. assurance -> 1, tax -> 2, admin -> 3, gcs -> 4, cas -> 5)
-    matched_entity = DEFAULT_ENTITY_NAME
-    for keyword, code in DEPARTMENT_TO_ENTITY_MAPPING.items():
-        if keyword in dept_lower:
-            matched_entity = code
-            break
-
-    # If keyword didn't match directly, check if it starts with a known code like "1 - Assurance", "2 - TAX"
-    if matched_entity == DEFAULT_ENTITY_NAME:
-        prefix = dept_str.split("-")[0].strip().split()[0].strip()
-        if prefix in DEPARTMENT_TO_ENTITY_MAPPING.values():
-            matched_entity = prefix
-
-    return dept_str, matched_entity
 
 
-def group_gl_records_by_account_and_department(
+def parse_account_single_dash(
+    record: dict[str, Any],
+    parts: list[str],
+    actual_dept_number: str,
+) -> dict[str, Any] | None:
+    """Format 2 (e.g. 1020-12): single dash -> acc=1020, workloc=1, dept=2, stkh=None."""
+    acc, code = parts[0].strip(), parts[1].strip()
+    if len(code) < 2 or not code[:2].isdigit():
+        return None
+    return _build_transformed_record(
+        record,
+        account_number=acc,
+        worklocation=code[0],
+        dept=code[1],
+        actual_dept_number=actual_dept_number,
+        stkh=None,
+    )
+
+
+def parse_account_two_dashes(
+    record: dict[str, Any],
+    parts: list[str],
+    actual_dept_number: str,
+) -> dict[str, Any] | None:
+    """Format 3 (e.g. 5019-12-100): two dashes -> acc=5019, workloc=1, dept=2, stkh=100."""
+    acc, code, stkh = parts[0].strip(), parts[1].strip(), parts[2].strip()
+    if len(code) < 2 or not code[:2].isdigit():
+        return None
+    return _build_transformed_record(
+        record,
+        account_number=acc,
+        worklocation=code[0],
+        dept=code[1],
+        actual_dept_number=actual_dept_number,
+        stkh=stkh or None,
+    )
+
+
+def parse_account_three_dashes(
+    record: dict[str, Any],
+    parts: list[str],
+    actual_dept_number: str,
+) -> None:
+    """Format 4 (e.g. 2019-12-45-100): excluded for now until client confirms mapping."""
+    return None
+
+
+def transform_gl_record(record: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    """Filter excluded accounts/departments and dispatch to the 4 account-format parsers."""
+    raw_acc = str(
+        record.get("accountNumber")
+        or record.get("account_number")
+        or record.get("account")
+        or record.get("glAccount")
+        or ""
+    ).strip()
+    raw_dept = str(
+        record.get("departmentCode")
+        or record.get("department_code")
+        or ""
+    ).strip()
+
+    if raw_acc.upper() in EXCLUDED_ACCOUNT_OR_DEPT_VALUES:
+        return None, f"Excluded or missing accountNumber '{raw_acc}'"
+    if raw_dept.upper() in {v for v in EXCLUDED_ACCOUNT_OR_DEPT_VALUES if v != ""}:
+        return None, f"Excluded departmentCode '{raw_dept}'"
+
+    parts = [p.strip() for p in raw_acc.split("-")]
+    dash_count = len(parts) - 1
+
+    if dash_count == 0:
+        return parse_account_no_dash(record, parts[0], raw_dept), None
+    if dash_count == 1:
+        parsed = parse_account_single_dash(record, parts, raw_dept)
+        return (parsed, None) if parsed else (None, f"Invalid 1-dash code in '{raw_acc}'")
+    if dash_count == 2:
+        parsed = parse_account_two_dashes(record, parts, raw_dept)
+        return (parsed, None) if parsed else (None, f"Invalid 2-dash code in '{raw_acc}'")
+    if dash_count == 3:
+        parse_account_three_dashes(record, parts, raw_dept)
+        return None, f"3-dash account format skipped: '{raw_acc}'"
+
+    return None, f"Unsupported accountNumber format '{raw_acc}'"
+
+
+def group_transformed_gl_records(
     records: list[dict[str, Any]],
-) -> dict[tuple[str, str, str], list[dict[str, Any]]]:
-    """Group Paycor General Ledger records by (normalized accountNumber, departmentDescription, entityCode)."""
-    grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
-
+) -> dict[tuple[str, str, str, str | None], list[dict[str, Any]]]:
+    """Group transformed GL records by (dept, account_number, worklocation, stkh)."""
+    grouped: dict[tuple[str, str, str, str | None], list[dict[str, Any]]] = {}
     for record in records:
-        acc = (
-            record.get("accountNumber")
-            or record.get("account_number")
-            or record.get("account")
-            or record.get("glAccount")
+        key = (
+            str(record.get("dept") or DEFAULT_ENTITY_NAME),
+            str(record.get("account_number") or ""),
+            str(record.get("worklocation") or DEFAULT_ENTITY_NAME),
+            record.get("stkh"),
         )
-        acc_key = normalize_account_number(acc)
-        dept_desc, entity_code = extract_department_and_entity(record)
-        group_key = (acc_key, dept_desc, entity_code)
-        grouped.setdefault(group_key, []).append(record)
-
+        grouped.setdefault(key, []).append(record)
     return grouped
+
+
+def _to_decimal(value: Any) -> Decimal:
+    if value is None or value == "":
+        return Decimal("0")
+    return Decimal(str(value).strip())
 
 
 def summarize_account_gl_records(
@@ -127,52 +203,58 @@ def summarize_account_gl_records(
     default_entry_date: str | None = None,
     department_description: str | None = None,
     entity_name: str | None = None,
+    work_location: str | None = None,
+    stkh: str | None = None,
 ) -> dict[str, Any] | None:
-    """Summarize all Paycor GL records for a single account and department into one journal line.
+    """Summarize all Paycor GL records for a single group into one Maconomy journal line.
 
-    Calculates Net = Total Debits - Total Credits.
+    Calculates Net = sum(Debit) - sum(Credit) using Decimal precision.
       - If Net > 0: debitbase = Net, creditbase = 0.0
       - If Net < 0: debitbase = 0.0, creditbase = abs(Net)
-      - If Net == 0.0: returns None (line suppressed to prevent Maconomy zero-dollar error).
+      - If Net == 0.00: returns None (line suppressed).
     """
-    total_net = 0.0
+    total_net = Decimal("0")
     entry_date: str | None = None
 
     for record in records:
-        raw_debit = float(record.get("debitAmount") or 0.0)
-        raw_credit = float(record.get("creditAmount") or 0.0)
+        raw_debit = _to_decimal(record.get("debitAmount"))
+        raw_credit = _to_decimal(record.get("creditAmount"))
         raw_amount = record.get("amount")
 
-        if raw_amount is not None and raw_debit == 0.0 and raw_credit == 0.0:
-            total_net += float(raw_amount)
+        if raw_amount is not None and raw_debit == Decimal("0") and raw_credit == Decimal("0"):
+            total_net += _to_decimal(raw_amount)
         else:
-            total_net += (raw_debit - raw_credit)
+            total_net += ((-raw_debit) - raw_credit)
 
         if not entry_date:
             d = record.get("checkDate") or record.get("entryDate")
             if d:
                 entry_date = str(d).split("T")[0]
-
+#deb-cred logic
     if not entry_date:
         raw_fallback = default_entry_date or datetime.now(_EASTERN_TZ).strftime("%Y-%m-%d")
         entry_date = str(raw_fallback).split("T")[0].strip()
     elif "T" in str(entry_date):
         entry_date = str(entry_date).split("T")[0]
 
-    total_net = round(total_net, 2)
-    if total_net == 0.0:
+    total_net = total_net.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if total_net == Decimal("0.00"):
         return None
 
-    if total_net > 0:
-        debit_val = total_net
+    if total_net > Decimal("0"):
+        debit_val = float(total_net * Decimal("100"))
         credit_val = 0.0
     else:
         debit_val = 0.0
-        credit_val = abs(total_net)
+        credit_val = float(-total_net * Decimal("100"))
 
-    # Maconomy line description ('entrytext'): use department description if available, else account description
-    if department_description and department_description.strip():
-        line_desc = department_description.strip()
+    # Description ('entrytext'): actual_dept_number (with '(stkh)' if stakeholder present, e.g. 500112(100))
+    actual_dept = str(records[0].get("actual_dept_number") or "").strip() if records else ""
+    if actual_dept:
+        line_desc = f"{actual_dept}({stkh})" if stkh else actual_dept
+    elif department_description and department_description.strip():
+        base_desc = department_description.strip()
+        line_desc = f"{base_desc}({stkh})" if stkh else base_desc
     else:
         line_desc = (
             records[0].get("description")
@@ -180,8 +262,8 @@ def summarize_account_gl_records(
             or f"Payroll Summary - {account_number}"
         )
 
-    # Entity dimension code
     final_entity = entity_name or DEFAULT_ENTITY_NAME
+    mapped_spec4 = WORK_LOCATION_MAPPING.get(str(work_location or "").strip(), DEFAULT_ENTITY_NAME)
 
     return {
         "accountnumber": account_number,
@@ -191,6 +273,8 @@ def summarize_account_gl_records(
         "entrytext": str(line_desc).strip()[:100],
         "typeofentry": DEFAULT_TYPE_OF_ENTRY,
         "entityname": final_entity,
+        "specification4name": mapped_spec4,
+        "localspec10name": str(stkh).strip() if stkh else DEFAULT_ENTITY_NAME,
     }
 
 

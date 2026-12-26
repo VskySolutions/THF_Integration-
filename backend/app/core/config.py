@@ -158,6 +158,7 @@ class Settings(BaseSettings):
         ge=0,
         le=59,
     )
+    #with fallback
     scheduler_paycor_payroll_day: str = "15,last"
     scheduler_paycor_payroll_hour_et: int = Field(default=23, ge=0, le=23)
     scheduler_paycor_payroll_minute_et: int = Field(default=0, ge=0, le=59)
