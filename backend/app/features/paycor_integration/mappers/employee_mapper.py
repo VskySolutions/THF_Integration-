@@ -847,7 +847,7 @@ def map_paycor_employee_to_maconomy(
         "billRateDescription": (
             "primaryemployeecategorynumber"
         ),
-        "skillLevel": "jobpricegroupnumber",
+        "maconomyJobPriceGroupNumber": "jobpricegroupnumber",
         "maconomyEntityName": "entityname",
     }
     if include_name_components:
@@ -936,6 +936,7 @@ MACONOMY_EMPLOYEE_UPDATE_FIELDS = (
     "personaltitle",
     "text10",
     "employeetype",
+    "jobpricegroupnumber",
     "remark5",
     "superioremployee",
     "absenceapprover",

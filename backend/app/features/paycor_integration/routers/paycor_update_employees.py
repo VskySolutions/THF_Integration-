@@ -31,7 +31,7 @@ LOGGER = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/paycor",
-    tags=["paycor-integration-update"],
+    tags=["paycor-employee-integration-update"],
     dependencies=[Depends(require_api_key)],
 )
 

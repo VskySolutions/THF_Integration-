@@ -86,7 +86,7 @@ def test_manual_update_still_returns_up_to_date_message():
         get_employee_by_number=AsyncMock(return_value={"employeeNumber": "306"})
     )
     service._load_maconomy_employee_reference_lookups = AsyncMock(
-        return_value=({}, {}, {}, None, {})
+        return_value=({}, {}, {}, None, {}, {})
     )
     service._resolve_maconomy_employee_references = (
         lambda employee, **kwargs: employee

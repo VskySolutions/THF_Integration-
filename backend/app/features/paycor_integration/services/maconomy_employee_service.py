@@ -97,6 +97,7 @@ EMPLOYEE_REVISION_TABLE_FIELDS = (
     "position",
     "specification4name",
     "employeetype",
+    "jobpricegroupnumber",
     "remark5",
     "text10",
     "date5",
@@ -217,6 +218,7 @@ class MaconomyEmployeeService:
         dict[str, str],
         MaconomyCountryLookups,
         dict[str, str],
+        dict[str, str | None],
     ]:
         """Return employee reference lookups."""
 
@@ -235,6 +237,7 @@ class MaconomyEmployeeService:
                     specification4_lookups,
                     country_lookups,
                     employee_types_by_description,
+                    job_price_groups_by_description,
                 ) = await asyncio.gather(
                     self._get_reference_lookup(
                         client,
@@ -256,6 +259,10 @@ class MaconomyEmployeeService:
                         client,
                         reconnect_token,
                     ),
+                    self._get_job_price_group_lookup(
+                        client,
+                        reconnect_token,
+                    ),
                 )
 
                 entities_by_description, active_entities_by_code = (
@@ -271,6 +278,7 @@ class MaconomyEmployeeService:
                     specification4_by_description,
                     country_lookups,
                     employee_types_by_description,
+                    job_price_groups_by_description,
                 )
 
         except MaconomyEmployeeServiceError:
@@ -1045,6 +1053,114 @@ class MaconomyEmployeeService:
             lookup[normalized_description] = code
 
         return lookup, active_codes
+
+    async def _get_job_price_group_lookup(
+        self,
+        client: httpx.AsyncClient,
+        reconnect_token: str,
+    ) -> dict[str, str | None]:
+        """Map Maconomy Job Price Group descriptions to their numbers."""
+        shortname = quote(self.settings.maconomy_shortname, safe="")
+        container_url = (
+            f"{self.settings.maconomy_url}/maconomy-api/containers/"
+            f"{shortname}/jobpricegroups"
+        )
+        instance_response = await client.post(
+            f"{container_url}/instances",
+            headers=self._container_headers(reconnect_token),
+            json={"panes": {
+                "card": {"fields": [
+                    "fromjobpricegroupnumber", "tojobpricegroupnumber",
+                ]},
+                "table": {"fields": ["jobpricegroupnumber", "description"]},
+            }},
+        )
+        instance_response.raise_for_status()
+        try:
+            instance_id = str(uuid.UUID(
+                instance_response.json()["meta"]["containerInstanceId"]
+            ))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise MaconomyEmployeeServiceError(
+                "Invalid Maconomy Job Price Groups instance response"
+            ) from exc
+        concurrency_token = self._get_concurrency_token(instance_response)
+
+        url = f"{container_url}/instances/{instance_id}/data;any"
+        page_size = 1000
+        offset = 0
+        lookup: dict[str, str | None] = {}
+
+        for _ in range(self.max_filter_pages):
+            headers = self._container_headers(reconnect_token)
+            headers["Maconomy-Concurrency-Control"] = concurrency_token
+            response = await client.post(
+                url,
+                headers=headers,
+                json={"offset": offset, "limit": page_size},
+            )
+            response.raise_for_status()
+            try:
+                pane = response.json()["panes"]["table"]
+                meta = pane["meta"]
+                records = pane["records"]
+            except (KeyError, TypeError, ValueError) as exc:
+                raise MaconomyEmployeeServiceError(
+                    "Invalid Maconomy Job Price Groups data response"
+                ) from exc
+
+            if not isinstance(meta, dict) or not isinstance(records, list):
+                raise MaconomyEmployeeServiceError(
+                    "Invalid Maconomy Job Price Groups data response"
+                )
+            row_count = self._parse_filter_count(meta.get("rowCount"), "rowCount")
+            row_offset = self._parse_filter_count(meta.get("rowOffset"), "rowOffset")
+            row_total_count = self._parse_optional_filter_count(
+                meta.get("rowTotalCount"), "rowTotalCount"
+            )
+            if row_offset != offset or row_count != len(records):
+                raise MaconomyEmployeeServiceError(
+                    "Maconomy Job Price Groups returned inconsistent pagination"
+                )
+            if row_count == 0 and row_total_count is not None and offset < row_total_count:
+                raise MaconomyEmployeeServiceError(
+                    "Maconomy Job Price Groups ended before all records were returned"
+                )
+
+            for record in records:
+                data = record.get("data") if isinstance(record, dict) else None
+                if not isinstance(data, dict):
+                    raise MaconomyEmployeeServiceError(
+                        "Invalid Maconomy Job Price Group record"
+                    )
+                description = self._normalize_lookup_value(data.get("description"))
+                number = self._normalize_lookup_value(data.get("jobpricegroupnumber"))
+                if not description or not number:
+                    continue
+                key = " ".join(description.split()).casefold()
+                if key in lookup and lookup[key] != number:
+                    lookup[key] = None  # Ambiguous: reject only employees using this group.
+                else:
+                    lookup[key] = number
+
+            offset += row_count
+            if row_total_count is not None and offset >= row_total_count:
+                break
+            if row_count == 0 or (row_total_count is None and row_count < page_size):
+                break
+            concurrency_token = response.headers.get(
+                "Maconomy-Concurrency-Control", concurrency_token
+            ).strip()
+        else:
+            raise MaconomyEmployeeServiceError(
+                "Maconomy Job Price Groups exceeded the maximum page limit"
+            )
+
+        if not lookup:
+            raise MaconomyEmployeeServiceError(
+                "Maconomy Job Price Groups returned no usable values"
+            )
+        return lookup
 
     async def _get_employee_type_lookup(
         self,

@@ -102,6 +102,10 @@ PAYCOR_FLSA_TO_MACONOMY_EMPLOYEE_TYPE = {
     "subcontractor": "subcontractor",
 }
 
+PAYCOR_SKILL_LEVEL_ALIASES = {
+    "admin": "ics",
+}
+
 
 # Employee update fields may be omitted and retried.
 
@@ -189,6 +193,7 @@ class PaycorEmployeeSyncService:
             specification4_by_description,
             country_lookups,
             employee_types_by_description,
+            job_price_groups_by_description,
         ) = await (
             self._load_maconomy_employee_reference_lookups()
         )
@@ -285,6 +290,9 @@ class PaycorEmployeeSyncService:
                         employee_types_by_description=(
                             employee_types_by_description
                         ),
+                        job_price_groups_by_description=(
+                            job_price_groups_by_description
+                        ),
                     )
                 )
 
@@ -359,25 +367,9 @@ class PaycorEmployeeSyncService:
             specification4_by_description,
             country_lookups,
             employee_types_by_description,
+            job_price_groups_by_description,
         ) = await (
             self._load_maconomy_employee_reference_lookups()
-        )
-        employee = (
-            self._resolve_maconomy_employee_references(
-                employee,
-                entities_by_description=(
-                    entities_by_description
-                ),
-                active_entities_by_code=(
-                    active_entities_by_code
-                ),
-                specification4_by_description=(
-                    specification4_by_description
-                ),
-                employee_types_by_description=(
-                    employee_types_by_description
-                ),
-            )
         )
         try:
             employee = self._apply_employee_address(
@@ -427,6 +419,15 @@ class PaycorEmployeeSyncService:
                 )
             )
 
+        employee = self._resolve_maconomy_employee_references(
+            employee,
+            entities_by_description=entities_by_description,
+            active_entities_by_code=active_entities_by_code,
+            specification4_by_description=specification4_by_description,
+            employee_types_by_description=employee_types_by_description,
+            job_price_groups_by_description=job_price_groups_by_description,
+        )
+
         return await self._sync_mapped_employee(
             session,
             employee,
@@ -470,6 +471,7 @@ class PaycorEmployeeSyncService:
             specification4_by_description,
             country_lookups,
             employee_types_by_description,
+            job_price_groups_by_description,
         ) = await (
             self._load_maconomy_employee_reference_lookups()
         )
@@ -487,6 +489,9 @@ class PaycorEmployeeSyncService:
                 ),
                 employee_types_by_description=(
                     employee_types_by_description
+                ),
+                job_price_groups_by_description=(
+                    job_price_groups_by_description
                 ),
             )
         )
@@ -634,6 +639,7 @@ class PaycorEmployeeSyncService:
             specification4_by_description,
             country_lookups,
             employee_types_by_description,
+            job_price_groups_by_description,
         ) = await (
             self._load_maconomy_employee_reference_lookups()
         )
@@ -780,6 +786,9 @@ class PaycorEmployeeSyncService:
                         ),
                         employee_types_by_description=(
                             employee_types_by_description
+                        ),
+                        job_price_groups_by_description=(
+                            job_price_groups_by_description
                         ),
                     )
                 )
@@ -929,6 +938,7 @@ class PaycorEmployeeSyncService:
         dict[str, str],
         MaconomyCountryLookups,
         dict[str, str],
+        dict[str, str | None],
     ]:
         """Load Maconomy employee reference values once."""
 
@@ -941,7 +951,7 @@ class PaycorEmployeeSyncService:
             raise PaycorEmployeeSyncServiceError(
                 "Unable to retrieve Maconomy Entity, "
                 "Specification 4, Countries, and Employee "
-                "Types reference data"
+                "Types, and Job Price Groups reference data"
             ) from exc
 
     @staticmethod
@@ -1017,6 +1027,7 @@ class PaycorEmployeeSyncService:
         active_entities_by_code: dict[str, str],
         specification4_by_description: dict[str, str],
         employee_types_by_description: dict[str, str],
+        job_price_groups_by_description: dict[str, str | None],
     ) -> dict[str, Any]:
         resolved_employee = dict(employee)
 
@@ -1069,6 +1080,25 @@ class PaycorEmployeeSyncService:
         resolved_employee[
             "maconomySpecification4Name"
         ] = specification4_code
+
+        skill_level = cls._normalize_reference_description(
+            employee.get("skillLevel")
+        )
+        if skill_level is None:
+            resolved_employee.pop("maconomyJobPriceGroupNumber", None)
+        else:
+            key = cls._reference_lookup_key(skill_level)
+            group_description = PAYCOR_SKILL_LEVEL_ALIASES.get(key, key)
+            if group_description not in job_price_groups_by_description:
+                raise PaycorEmployeeSyncServiceError(
+                    f"No Maconomy Job Price Group matches Paycor skill level {skill_level!r}"
+                )
+            group_number = job_price_groups_by_description[group_description]
+            if group_number is None:
+                raise PaycorEmployeeSyncServiceError(
+                    f"Ambiguous Maconomy Job Price Group for Paycor skill level {skill_level!r}"
+                )
+            resolved_employee["maconomyJobPriceGroupNumber"] = group_number
 
         flsa = cls._normalize_reference_description(
             employee.get("flsa")
