@@ -31,6 +31,8 @@ JOB_FIELDS = [
     "electronicmailaddress",
     "projectmanagernumber",
     "projectmanagername",
+    "accountmanagernumber",
+    "accountmanagername",
     "locationname",
     "specification2name",
     "closed",
@@ -44,7 +46,6 @@ JOB_FIELDS = [
     "text18",
     "date3",
     "versionnumber",
-    "purposename",
     "popup2",  # fiscal year end month (popup type jobpopuptype2)
 ]
 JOB_FILTER_LIMIT = 5000
@@ -189,9 +190,8 @@ class MaconomyService:
         employee_numbers = self._unique_job_values(
             jobs,
             "projectmanagernumber",
-            "specification5name",
+            "accountmanagernumber",
             "employeenumber6",
-            "purposename"
         )
 
         customers = (
@@ -299,11 +299,8 @@ class MaconomyService:
                 "employee6_email": match(
                     employees, job.get("employeenumber6"), "electronicmailaddress"
                 ),
-                "spec5_email": match(
-                    employees, job.get("specification5name"), "electronicmailaddress"
-                ),
-                "purposename_email": match(
-                    employees, job.get("purposename"), "electronicmailaddress"
+                "accountmanager_email": match(
+                    employees, job.get("accountmanagernumber"), "electronicmailaddress"
                 ),
             })
         return enriched_jobs
@@ -316,8 +313,8 @@ class MaconomyService:
             role_name
             for field_name, role_name in (
                 ("employee6_email", "Billing Manager"),
-                ("spec5_email", "CSE"),
-                ("purposename_email", "Engagement Partner"),
+                ("projectmanager_email", "Engagement Executive"),
+                ("accountmanager_email", "CSE"),
             )
             if job.get(field_name) is None
             or not str(job.get(field_name)).strip()

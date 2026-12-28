@@ -177,6 +177,14 @@ class PaycorPayrollService:
                     headers=headers,
                     params=params,
                 )
+                if response.status_code == 401:
+                    access_token = await self.get_access_token(client)
+                    headers["Authorization"] = f"Bearer {access_token}"
+                    response = await client.get(
+                        url,
+                        headers=headers,
+                        params=params,
+                    )
 
                 if response.is_error:
                     LOGGER.error(
@@ -206,6 +214,12 @@ class PaycorPayrollService:
                         break
                 else:
                     break
+            else:
+                if curr_token and has_more:
+                    raise PaycorPayrollServiceError(
+                        message=f"Paycor payrollProcessing exceeded {max_pages} pages.",
+                        status_code=502,
+                    )
 
             return {
                 "records": all_records,
@@ -268,6 +282,14 @@ class PaycorPayrollService:
                     headers=headers,
                     params=params,
                 )
+                if response.status_code == 401:
+                    access_token = await self.get_access_token(http_client)
+                    headers["Authorization"] = f"Bearer {access_token}"
+                    response = await http_client.get(
+                        url,
+                        headers=headers,
+                        params=params,
+                    )
 
                 if response.is_error:
                     LOGGER.error(
@@ -299,6 +321,12 @@ class PaycorPayrollService:
                         break
                 else:
                     break
+            else:
+                if curr_token and has_more:
+                    raise PaycorPayrollServiceError(
+                        message=f"Paycor generalLedgerWithEmployee exceeded {max_pages} pages for plannerId {planner_id}.",
+                        status_code=502,
+                    )
 
             return {
                 "plannerId": planner_id,

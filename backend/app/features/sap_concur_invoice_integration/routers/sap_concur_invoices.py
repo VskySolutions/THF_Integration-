@@ -53,6 +53,7 @@ router = APIRouter(
     prefix="/sap-concur-invoices",
     tags=["sap-concur-invoice-integration"],
     dependencies=[Depends(require_api_key)],
+    include_in_schema=False,
 )
 
 DatabaseSession = Annotated[AsyncSession, Depends(get_db)]

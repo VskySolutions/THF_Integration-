@@ -54,6 +54,7 @@ GENERAL_JOURNAL_TABLE_FIELDS = [
     "specification2name",
     "specification3name",
     "specification4name",
+    "localspec10name",
 ]
 
 

@@ -10,6 +10,7 @@ from app.features.sap_concur_vendor_integration.models.integration_log import (
 )
 
 BATCH_EMPTY_MESSAGE = "No vendors fetched from concur"
+BATCH_NO_NEW_VENDORS_MESSAGE = "No new vendor found in SAP Concur to sync"
 BATCH_FETCH_FAILURE_PREFIX = "Failed to fetch vendors from SAP Concur:"
 
 

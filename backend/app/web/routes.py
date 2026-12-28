@@ -33,7 +33,10 @@ from app.features.paycor_integration.models import (
     PaycorIntegrationLog,
     PaycorTimesheetIntegrationLog,
 )
-from app.features.paycor_payroll_integration.models import PaycorPayrollIntegrationLog
+from app.features.paycor_payroll_integration.models import (
+    PaycorPayrollIntegrationLog,
+    PaycorPayrollJournalMappingLog,
+)
 from app.features.sap_concur_employee_integration.models.employee_sync_tracking import (
     EmployeeSyncLog,
 )
@@ -81,6 +84,7 @@ from app.features.sap_concur_vendor_integration.models.integration_log import (
 from app.features.sap_concur_vendor_integration.services.integration_log_service import (
     BATCH_EMPTY_MESSAGE,
     BATCH_FETCH_FAILURE_PREFIX,
+    BATCH_NO_NEW_VENDORS_MESSAGE,
 )
 from app.features.user_activity.models import UserActivityLog
 from app.features.user_activity.services import log_activity
@@ -1921,23 +1925,43 @@ async def integration_logs(
         )
 
     if integration.identifier_unique_name == IntegrationServiceIdentifier.PAYCOR_PAYROLL_JOURNAL_SYNC.value:
-        log_result = await session.execute(
-            select(PaycorPayrollIntegrationLog)
-            .options(
-                selectinload(PaycorPayrollIntegrationLog.journal_mapping_log)
+        journal_result = await session.execute(
+            select(
+                PaycorPayrollJournalMappingLog.maconomy_journal_number.label("journal_number"),
+                func.max(PaycorPayrollJournalMappingLog.maconomy_instance_id).label("instance_id"),
+                func.max(PaycorPayrollJournalMappingLog.paycor_planner_id).label("planner_id"),
+                func.count(PaycorPayrollJournalMappingLog.id).label("journal_lines_count"),
+                func.coalesce(func.sum(PaycorPayrollJournalMappingLog.lines_count), 0).label("raw_records_count"),
+                func.max(PaycorPayrollJournalMappingLog.created_on_utc).label("created_on_utc"),
             )
-            .order_by(PaycorPayrollIntegrationLog.created_on_utc.desc())
-            .limit(1000)
+            .where(
+                PaycorPayrollJournalMappingLog.maconomy_journal_number.is_not(None),
+                PaycorPayrollJournalMappingLog.maconomy_journal_number != "",
+            )
+            .group_by(PaycorPayrollJournalMappingLog.maconomy_journal_number)
+            .order_by(func.max(PaycorPayrollJournalMappingLog.created_on_utc).desc())
+            .limit(250)
         )
-        activity_logs = list(log_result.scalars().all())
-        successful_logs = sum(
-            log.status.value in ("SUCCESS", "PARTIAL_SUCCESS") for log in activity_logs
+        journal_entries = [
+            {
+                "journal_number": row.journal_number,
+                "instance_id": row.instance_id,
+                "planner_id": row.planner_id,
+                "journal_lines_count": row.journal_lines_count,
+                "raw_records_count": row.raw_records_count,
+                "created_on_utc": row.created_on_utc,
+                "status": "SUCCESS",
+            }
+            for row in journal_result.all()
+        ]
+        failed_count_result = await session.execute(
+            select(func.count(PaycorPayrollIntegrationLog.id)).where(
+                PaycorPayrollIntegrationLog.status == "FAILED"
+            )
         )
-        total_logs = len(activity_logs)
-        created_journals = sum(
-            1 for log in activity_logs
-            if log.journal_mapping_log and log.journal_mapping_log.maconomy_journal_number
-        )
+        failed_logs_count = int(failed_count_result.scalar_one() or 0)
+        total_journals = len(journal_entries)
+
         return templates.TemplateResponse(
             request=request,
             name="paycor_payroll_dashboard.html",
@@ -1945,22 +1969,17 @@ async def integration_logs(
                 "current_user": current_user,
                 "csrf_token": ensure_csrf_token(request),
                 "integration": integration,
-                "activity_logs": activity_logs,
+                "journal_entries": journal_entries,
                 "metrics": {
-                    "total_activity": total_logs,
-                    "success_rate": (
-                        round(successful_logs / total_logs * 100, 1)
-                        if total_logs
+                    "total_activity": total_journals,
+                    "success_rate": 100.0 if total_journals and failed_logs_count == 0 else (
+                        round(total_journals / (total_journals + failed_logs_count) * 100, 1)
+                        if (total_journals + failed_logs_count) > 0
                         else 0
                     ),
-                    "created_journals": created_journals,
-                    "failed": sum(
-                        log.status.value == "FAILED"
-                        for log in activity_logs
-                    ),
-                    "latest_activity": (
-                        activity_logs[0] if activity_logs else None
-                    ),
+                    "created_journals": total_journals,
+                    "failed": failed_logs_count,
+                    "latest_activity": journal_entries[0] if journal_entries else None,
                 },
                 "flash_message": flash_message,
                 "flash_category": flash_category,
@@ -2455,6 +2474,132 @@ async def caseware_run_jobs(
 
 
 @router.get(
+    "/integrations/{integration_id}/payroll-journals/{journal_number}/lines",
+    name="paycor_payroll_journal_lines",
+    include_in_schema=False,
+)
+async def paycor_payroll_journal_lines(
+    integration_id: uuid.UUID,
+    journal_number: str,
+    current_user: AuthenticatedUser,
+    session: Annotated[AsyncSession, Depends(get_db)],
+    tab: str = "lines",
+    offset: int = 0,
+    limit: int = 50,
+) -> dict[str, object]:
+    """Fetch paginated journal lines, skipped, or failed logs for a journal."""
+    integration_result = await session.execute(
+        select(IntegrationService).where(
+            IntegrationService.id == integration_id,
+            IntegrationService.identifier_unique_name
+            == IntegrationServiceIdentifier.PAYCOR_PAYROLL_JOURNAL_SYNC.value,
+            IntegrationService.is_deleted.is_(False),
+        )
+    )
+    if integration_result.scalar_one_or_none() is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Paycor payroll integration service not found.",
+        )
+
+    safe_offset = max(0, offset)
+    safe_limit = min(max(1, limit), 200)
+    normalized_tab = tab.strip().lower()
+    if normalized_tab not in {"lines", "skipped", "failed"}:
+        normalized_tab = "lines"
+
+    lines_count_res = await session.execute(
+        select(func.count(PaycorPayrollJournalMappingLog.id)).where(
+            PaycorPayrollJournalMappingLog.maconomy_journal_number == journal_number,
+            (PaycorPayrollJournalMappingLog.status == "SUCCESS")
+            | (PaycorPayrollJournalMappingLog.status.is_(None)),
+        )
+    )
+    skipped_conditions = [
+        PaycorPayrollJournalMappingLog.maconomy_journal_number == journal_number,
+        PaycorPayrollJournalMappingLog.status == "SKIPPED",
+    ]
+    failed_conditions = [
+        PaycorPayrollJournalMappingLog.maconomy_journal_number == journal_number,
+        PaycorPayrollJournalMappingLog.status == "FAILED",
+    ]
+
+    skipped_count_res = await session.execute(
+        select(func.count(PaycorPayrollJournalMappingLog.id)).where(*skipped_conditions)
+    )
+    failed_count_res = await session.execute(
+        select(func.count(PaycorPayrollJournalMappingLog.id)).where(*failed_conditions)
+    )
+    counts = {
+        "lines": int(lines_count_res.scalar_one() or 0),
+        "skipped": int(skipped_count_res.scalar_one() or 0),
+        "failed": int(failed_count_res.scalar_one() or 0),
+    }
+
+    if normalized_tab == "lines":
+        lines_result = await session.execute(
+            select(PaycorPayrollJournalMappingLog)
+            .where(
+                PaycorPayrollJournalMappingLog.maconomy_journal_number == journal_number,
+                (PaycorPayrollJournalMappingLog.status == "SUCCESS")
+                | (PaycorPayrollJournalMappingLog.status.is_(None)),
+            )
+            .order_by(
+                PaycorPayrollJournalMappingLog.account_number.asc(),
+                PaycorPayrollJournalMappingLog.entity_code.asc(),
+                PaycorPayrollJournalMappingLog.work_location.asc(),
+            )
+            .offset(safe_offset)
+            .limit(safe_limit)
+        )
+        rows = list(lines_result.scalars().all())
+        items = [
+            {
+                "account_number": row.account_number,
+                "entity_code": row.entity_code or "-",
+                "work_location": row.work_location or "-",
+                "stakeholder_code": row.stakeholder_code or "",
+                "lines_count": row.lines_count or 0,
+                "status": "Successful",
+                "created_on_utc": row.created_on_utc.strftime("%d %b %Y, %H:%M:%S UTC"),
+            }
+            for row in rows
+        ]
+    else:
+        target_conditions = skipped_conditions if normalized_tab == "skipped" else failed_conditions
+        logs_result = await session.execute(
+            select(PaycorPayrollJournalMappingLog)
+            .where(*target_conditions)
+            .order_by(PaycorPayrollJournalMappingLog.created_on_utc.desc())
+            .offset(safe_offset)
+            .limit(safe_limit)
+        )
+        rows = list(logs_result.scalars().all())
+        items = [
+            {
+                "account_number": row.account_number or "-",
+                "planner_id": row.paycor_planner_id or "-",
+                "message": row.message or "No message recorded",
+                "status": "Skipped" if normalized_tab == "skipped" else "Failed",
+                "created_on_utc": row.created_on_utc.strftime("%d %b %Y, %H:%M:%S UTC"),
+            }
+            for row in rows
+        ]
+
+    total_count = counts[normalized_tab]
+    return {
+        "journal_number": journal_number,
+        "tab": normalized_tab,
+        "counts": counts,
+        "total_count": total_count,
+        "offset": safe_offset,
+        "limit": safe_limit,
+        "has_more": (safe_offset + len(items)) < total_count,
+        "items": items,
+    }
+
+
+@router.get(
     "/user-activities",
     response_class=HTMLResponse,
     name="user_activities",
@@ -2891,6 +3036,15 @@ def _group_expense_report_executions(
                 execution.batch_status = log.status
                 execution.batch_result = result
         else:
+            stages = details
+            if not execution.is_retry:
+                stages = {
+                    key: stage
+                    for key, stage in details.items()
+                    if key in ("expense_sheet", "expense_lines", "submission", "approval")
+                    and isinstance(stage, dict)
+                    and stage
+                }
             execution.reports.append(
                 _ExpenseReportOutcome(
                     report_id=log.report_id,
@@ -2898,7 +3052,7 @@ def _group_expense_report_executions(
                     recorded_at=recorded_at,
                     status=log.status,
                     result=result,
-                    stages=details if execution.is_retry else {},
+                    stages=stages,
                 )
             )
     return list(executions.values())
@@ -3058,7 +3212,7 @@ def _group_vendor_logs(
         # Vendor errors can also have missing identifiers, such as a blank code.
         message = log.message or ""
         if not (log.sap_concur_vendor_code or log.maconomy_vendor_code) and (
-            message == BATCH_EMPTY_MESSAGE
+            message in (BATCH_EMPTY_MESSAGE, BATCH_NO_NEW_VENDORS_MESSAGE)
             or message.startswith(BATCH_FETCH_FAILURE_PREFIX)
         ):
             execution.messages.append(log)

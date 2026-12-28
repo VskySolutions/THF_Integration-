@@ -1,5 +1,6 @@
 """Validation utilities for Paycor Payroll to Maconomy Journal sync."""
 
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
 
@@ -30,11 +31,38 @@ def validate_journal_payload(
             "lines": [],
         }
 
+    total_debit = sum(
+        (Decimal(str(line.get("debitbase") or 0)) for line in lines),
+        Decimal("0"),
+    ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    total_credit = sum(
+        (Decimal(str(line.get("creditbase") or 0)) for line in lines),
+        Decimal("0"),
+    ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    if total_debit != total_credit:
+        return {
+            "should_create": True,
+            "create": "yes",
+            "lines_count": lines_count,
+            # "skip_reason": (
+            #     f"Journal out of balance: total debit ({total_debit}) != "
+            #     f"total credit ({total_credit})."
+            # ),
+            "skip_reason":None,
+            "total_debit": float(total_debit),
+            "total_credit": float(total_credit),
+            "card_data": card_data,
+            "lines": lines,
+        }
+
     return {
         "should_create": True,
         "create": "yes",
         "lines_count": lines_count,
         "skip_reason": None,
+        "total_debit": float(total_debit),
+        "total_credit": float(total_credit),
         "card_data": card_data,
         "lines": lines,
     }

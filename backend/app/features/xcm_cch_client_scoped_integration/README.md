@@ -142,8 +142,8 @@ must have all of the following resolved values:
 | Business role/value | Enriched field | CCH field |
 |---|---|---|
 | Billing Manager (InCharge) | `employee6_email` | `responsiblePerson` |
-| CSE (Engagement Executive) | `spec5_email` | `auditPartner` |
-| Engagement Partner (Engagement SH) | `purposename_email` | `taxPartner` |
+| Engagement Executive (Project Manager) | `projectmanager_email` | `auditPartner` |
+| CSE (Account Manager) | `accountmanager_email` | `taxPartner` |
 | Return Type | `specification2_description` | `primaryTask` / task `taskType` |
 
 The three role values must resolve to non-blank employee email addresses. The
@@ -159,7 +159,7 @@ Reference data is fetched only for jobs that do not already exist in CCH.
 | Maconomy container | Lookup values | Returned fields |
 |---|---|---|
 | `customercard/filter` | `customernumber` | `customernumber`, `name1`, `fiscalyearendmonth` |
-| `employees/filter` | `projectmanagernumber`, `specification5name`, `employeenumber6`, `purposename` | `employeenumber`, `electronicmailaddress` |
+| `employees/filter` | `projectmanagernumber`, `accountmanagernumber`, `employeenumber6` | `employeenumber`, `electronicmailaddress` |
 | `specification1/filter` | All records | `specification1name`, `description` |
 | `specification2/filter` | All records | `specification2name`, `description` |
 
@@ -169,15 +169,15 @@ authentication token.
 
 ### Tax-partner resolution
 
-Maconomy `purposename` contains an employee number, not an email address. The
+Maconomy `accountmanagernumber` contains an employee number, not an email address. The
 integration resolves that employee number before building the CCH payload.
 
 ```mermaid
 flowchart LR
-    A["Job purposename<br/>employee number"]
-    B["employees/filter<br/>employeenumber = purposename"]
+    A["Job accountmanagernumber<br/>employee number"]
+    B["employees/filter<br/>employeenumber = accountmanagernumber"]
     C["Employee electronicmailaddress"]
-    D["Enriched job<br/>purposename_email"]
+    D["Enriched job<br/>accountmanager_email"]
     E["CCH client payload<br/>taxPartner"]
 
     A --> B --> C --> D --> E
@@ -186,15 +186,15 @@ flowchart LR
 The exact mapping is:
 
 ```text
-job.purposename
+job.accountmanagernumber
     -> employee.employeenumber
     -> employee.electronicmailaddress
-    -> job.purposename_email
+    -> job.accountmanager_email
     -> CCH taxPartner
 ```
 
-If `purposename` is empty, no employee matches, or the matched employee has no
-email, `purposename_email` and `taxPartner` are `null`, and the job is marked
+If `accountmanagernumber` is empty, no employee matches, or the matched employee has no
+email, `accountmanager_email` and `taxPartner` are `null`, and the job is marked
 ineligible before the CCH request.
 
 ## Enriched job fields
@@ -207,8 +207,7 @@ ineligible before the CCH request.
 | `specification2_description` | Matching Specification 2 description |
 | `projectmanager_email` | Project manager employee email |
 | `employee6_email` | Employee 6 email |
-| `spec5_email` | Specification 5 employee email |
-| `purposename_email` | Purpose employee email used for the tax partner |
+| `accountmanager_email` | Account manager (CSE) employee email, used for the tax partner |
 
 Numeric months, full month names, and abbreviated month names are accepted for
 `periodenddate`. Missing or invalid reference values produce `null`.
@@ -235,8 +234,8 @@ POST /xcmrestservices/vnext/api/v2.1/Client
 | `active` | Constant `Y` |
 | `primaryTask` | `specification2_description` |
 | `periodEndDate` | `periodenddate` |
-| `auditPartner` | `spec5_email` |
-| `taxPartner` | `purposename_email` |
+| `auditPartner` | `projectmanager_email` |
+| `taxPartner` | `accountmanager_email` |
 
 ## CCH task creation
 
@@ -364,7 +363,7 @@ in the processed job result whenever processing can continue.
 - A request sends at most 40 eligible jobs to the CCH lookup.
 - Maconomy filter calls do not paginate beyond their configured limit.
 - Existing CCH clients are detected and excluded; they are not updated.
-- A missing purpose employee email results in `taxPartner: null` rather than an
+- A missing account manager (CSE) email results in `taxPartner: null` rather than an
   integration-side validation failure.
 - The client-scoped integration has its own service switch and is independent
   of the older CCH task-mapping integration.

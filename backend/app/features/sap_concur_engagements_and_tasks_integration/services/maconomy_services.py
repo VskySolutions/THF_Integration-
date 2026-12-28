@@ -214,21 +214,14 @@ class MaconomyService:
         *,
         today: date | None = None,
     ) -> list[dict[str, Any]]:
-        """ONE api_tasks/filter call for all given task lists.
-
-        Returns raw task records (taskname, tasklist, description,
-        activitynumber, activitytype). Restricted to approved tasks
-        (``approved=true``) whose ``approvaldate`` falls within the
-        current two-day window (yesterday..today). No expense-eligibility
-        filters are applied.
-        """
+        """Fetch approved tasks that allow expense registration in one request."""
         if not task_lists:
             return []
         or_clause = self._build_or_restriction("tasklist", task_lists)
         restriction = (
             f"({or_clause}) "
             "and approved=true "
-
+            "and allowexpenseregistration = true"
         )
         payload: dict[str, Any] = {
             "restriction": restriction,

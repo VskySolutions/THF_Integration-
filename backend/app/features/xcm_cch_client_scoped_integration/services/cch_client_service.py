@@ -280,10 +280,10 @@ class CCHClientService:
             # "auditManager": to be confirmed
             # "auditSenior": to be confirmed
             "auditPartner": (
-                job.get("spec5_email") if job.get("spec5_email") else None
+                job.get("projectmanager_email") if job.get("projectmanager_email") else None
             ),
             # "auditStaff": : to be confirmed
-            "taxPartner": job.get("purposename_email") if job.get("purposename_email") else None,
+            "taxPartner": job.get("accountmanager_email") if job.get("accountmanager_email") else None,
         }
 
         first_name = optional_string(job.get("customerremark27"))

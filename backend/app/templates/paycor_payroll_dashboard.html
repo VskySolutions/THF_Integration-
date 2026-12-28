@@ -20,6 +20,20 @@
     .detail-value { color: var(--falcon-ink); overflow-wrap: anywhere; }
     .detail-message { background: #f7f9fc; border: 1px solid var(--falcon-border); border-radius: .6rem; min-height: 5rem; padding: .9rem; white-space: pre-wrap; }
     .modal-section + .modal-section { border-top: 1px solid var(--falcon-border); margin-top: 1.25rem; padding-top: 1.25rem; }
+    .payroll-detail-tabs { border-bottom: 1px solid var(--falcon-border); gap: 1.25rem; margin-bottom: 1.25rem; }
+    .payroll-detail-tabs .nav-link {
+        background: transparent; border: 0; border-bottom: 2px solid transparent; border-radius: 0;
+        color: #53627a; font-weight: 600; padding: .6rem .25rem;
+    }
+    .payroll-detail-tabs .nav-link:hover { color: var(--falcon-blue); }
+    .payroll-detail-tabs .nav-link.active { border-bottom-color: var(--falcon-blue); color: var(--falcon-blue); }
+    .tab-count-pill {
+        background: #f1f4f8; border: 1px solid var(--falcon-border); border-radius: 999px;
+        color: #1f2937; display: inline-flex; font-size: .75rem; font-weight: 700;
+        margin-left: .4rem; min-width: 1.5rem; padding: .1rem .45rem; justify-content: center;
+    }
+    .journal-lines-scroll { max-height: 22rem; overflow-y: auto; border: 1px solid var(--falcon-border); border-radius: .6rem; }
+    .journal-lines-scroll thead th { position: sticky; top: 0; background: #f7f9fc; z-index: 1; }
 </style>
 {% endblock %}
 
@@ -131,71 +145,48 @@
         <div class="card-body p-3 p-md-4">
             <div class="d-flex align-items-center gap-2 mb-1">
                 <h2 class="h5 fw-bold mb-0">Payroll journal history</h2>
-                <span class="badge text-bg-light border">{{ activity_logs | length }}</span>
+                <span class="badge text-bg-light border">{{ journal_entries | length }}</span>
             </div>
-            <p class="text-secondary small mb-3">Outcomes recorded for Paycor payrun general journals posted to Maconomy.</p>
+            <p class="text-secondary small mb-3">Maconomy General Journals created from Paycor payroll runs.</p>
             <div class="table-responsive">
                 <table id="payrollActivityTable" class="table table-hover align-middle w-100">
                     <thead>
                         <tr>
                             <th>Time (UTC)</th>
-                            <th>Planner ID</th>
-                            <th>Account Number</th>
                             <th>Journal #</th>
-                            <th>Action</th>
+                            <th>Planner ID</th>
+                            <th>Journal Lines</th>
+                            <th>Raw Records</th>
                             <th>Status</th>
-                            <th>Result</th>
                             <th data-orderable="false">Details</th>
                         </tr>
                     </thead>
                     <tbody>
-                    {% for log in activity_logs %}
-                    {% set mapping = log.journal_mapping_log %}
+                    {% for entry in journal_entries %}
                     <tr>
-                        <td data-order="{{ log.created_on_utc.isoformat() }}">{{ log.created_on_utc.strftime('%d %b %Y, %H:%M:%S') }}</td>
+                        <td data-order="{{ entry.created_on_utc.isoformat() }}">{{ entry.created_on_utc.strftime('%d %b %Y, %H:%M:%S') }}</td>
                         <td>
-                            <code class="planner-id" title="{{ log.paycor_planner_id or '' }}">{{ (log.paycor_planner_id or 'Unavailable')[:12] }}&hellip;</code>
+                            <span class="badge text-bg-info font-monospace">{{ entry.journal_number }}</span>
                         </td>
                         <td>
-                            <div class="fw-semibold">{{ log.account_number or (mapping.account_number if mapping else 'N/A') }}</div>
-                            {% if mapping and mapping.entity_code %}
-                            <span class="badge text-bg-light border small">Entity {{ mapping.entity_code }}</span>
-                            {% endif %}
+                            <code class="planner-id" title="{{ entry.planner_id or '' }}">{{ (entry.planner_id or 'Unavailable')[:12] }}&hellip;</code>
                         </td>
+                        <td><span class="fw-semibold">{{ entry.journal_lines_count }}</span></td>
+                        <td>{{ entry.raw_records_count }}</td>
                         <td>
-                            {% if mapping and mapping.maconomy_journal_number %}
-                            <span class="badge text-bg-info font-monospace">{{ mapping.maconomy_journal_number }}</span>
-                            {% else %}
-                            <span class="text-muted small">&mdash;</span>
-                            {% endif %}
-                        </td>
-                        <td><span class="badge {{ 'text-bg-primary' if log.action.value == 'CREATE' else 'text-bg-secondary' }}">{{ log.action.value | replace('_', ' ') | title }}</span></td>
-                        <td>
-                            {% if log.status.value == 'SUCCESS' %}
                             <span class="badge text-bg-success">Success</span>
-                            {% elif log.status.value == 'SKIPPED' %}
-                            <span class="badge text-bg-warning">Skipped</span>
-                            {% elif log.status.value == 'PARTIAL_SUCCESS' %}
-                            <span class="badge text-bg-info">Partial</span>
-                            {% else %}
-                            <span class="badge text-bg-danger">Failed</span>
-                            {% endif %}
                         </td>
-                        <td class="message-cell" title="{{ log.message or '' }}">{{ log.message or 'No message recorded' }}</td>
                         <td>
                             <button type="button" class="btn btn-sm btn-outline-secondary view-payroll-detail"
                                     data-bs-toggle="modal" data-bs-target="#activityDetailModal"
-                                    data-created="{{ log.created_on_utc.strftime('%d %b %Y, %H:%M:%S UTC') }}"
-                                    data-planner-id="{{ log.paycor_planner_id or 'Not available' }}"
-                                    data-account-number="{{ log.account_number or (mapping.account_number if mapping else 'Not available') }}"
-                                    data-entity-code="{{ mapping.entity_code if mapping and mapping.entity_code else 'Not available' }}"
-                                    data-lines-count="{{ mapping.lines_count if mapping and mapping.lines_count is not none else 'Not available' }}"
-                                    data-run-type="{{ mapping.paycor_run_type if mapping and mapping.paycor_run_type else 'Not available' }}"
-                                    data-maconomy-journal="{{ mapping.maconomy_journal_number if mapping and mapping.maconomy_journal_number else 'Not created' }}"
-                                    data-maconomy-instance="{{ mapping.maconomy_instance_id if mapping and mapping.maconomy_instance_id else 'Not available' }}"
-                                    data-action="{{ log.action.value | replace('_', ' ') | title }}"
-                                    data-status="{{ log.status.value | title }}"
-                                    data-message="{{ log.message or 'No message recorded' }}">View details</button>
+                                    data-created="{{ entry.created_on_utc.strftime('%d %b %Y, %H:%M:%S UTC') }}"
+                                    data-created-date="{{ entry.created_on_utc.strftime('%Y-%m-%d') }}"
+                                    data-planner-id="{{ entry.planner_id or 'Not available' }}"
+                                    data-lines-count="{{ entry.journal_lines_count }}"
+                                    data-raw-records="{{ entry.raw_records_count }}"
+                                    data-maconomy-journal="{{ entry.journal_number }}"
+                                    data-maconomy-instance="{{ entry.instance_id or 'Not available' }}"
+                                    data-status="Success">View details</button>
                         </td>
                     </tr>
                     {% endfor %}
@@ -214,30 +205,114 @@
             <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
         </div>
         <div class="modal-body p-4">
-            <section class="modal-section mt-0 pt-0 border-0">
-                <h3 class="h6 fw-bold mb-3">Operation</h3>
-                <div class="row g-3">
-                    <div class="col-sm-6"><div class="detail-label">Time</div><div class="detail-value mt-1" id="detailCreated"></div></div>
-                    <div class="col-sm-3"><div class="detail-label">Action</div><div class="detail-value mt-1" id="detailAction"></div></div>
-                    <div class="col-sm-3"><div class="detail-label">Status</div><div class="detail-value mt-1" id="detailStatus"></div></div>
+            <ul class="nav payroll-detail-tabs" id="payrollDetailTabs" role="tablist">
+                <li class="nav-item" role="presentation">
+                    <button class="nav-link active" id="tab-journal-overview-btn" data-bs-toggle="tab" data-bs-target="#tab-journal-overview" type="button" role="tab" aria-controls="tab-journal-overview" aria-selected="true">
+                        Details
+                    </button>
+                </li>
+                <li class="nav-item" role="presentation">
+                    <button class="nav-link" id="tab-journal-lines-btn" data-bs-toggle="tab" data-bs-target="#tab-journal-lines" type="button" role="tab" aria-controls="tab-journal-lines" aria-selected="false">
+                        Journal lines <span class="tab-count-pill" id="detailLinesBadge">0</span>
+                    </button>
+                </li>
+                <li class="nav-item" role="presentation">
+                    <button class="nav-link" id="tab-journal-skipped-btn" data-bs-toggle="tab" data-bs-target="#tab-journal-skipped" type="button" role="tab" aria-controls="tab-journal-skipped" aria-selected="false">
+                        Skipped <span class="tab-count-pill" id="detailSkippedBadge">0</span>
+                    </button>
+                </li>
+                <li class="nav-item" role="presentation">
+                    <button class="nav-link" id="tab-journal-failed-btn" data-bs-toggle="tab" data-bs-target="#tab-journal-failed" type="button" role="tab" aria-controls="tab-journal-failed" aria-selected="false">
+                        Failed <span class="tab-count-pill" id="detailFailedBadge">0</span>
+                    </button>
+                </li>
+            </ul>
+            <div class="tab-content" id="payrollDetailTabContent">
+                <div class="tab-pane fade show active" id="tab-journal-overview" role="tabpanel" aria-labelledby="tab-journal-overview-btn">
+                    <section class="modal-section mt-0 pt-0 border-0">
+                        <h3 class="h6 fw-bold mb-3">Operation</h3>
+                        <div class="row g-3">
+                            <div class="col-sm-8"><div class="detail-label">Time</div><div class="detail-value mt-1" id="detailCreated"></div></div>
+                            <div class="col-sm-4"><div class="detail-label">Status</div><div class="detail-value mt-1" id="detailStatus"></div></div>
+                        </div>
+                    </section>
+                    <section class="modal-section">
+                        <h3 class="h6 fw-bold mb-3">Paycor & Maconomy Mapping</h3>
+                        <div class="row g-3">
+                            <div class="col-sm-6"><div class="detail-label">Maconomy Journal #</div><div class="detail-value mt-1 font-monospace fw-bold text-primary" id="detailMaconomyJournal"></div></div>
+                            <div class="col-sm-6"><div class="detail-label">Maconomy Instance ID</div><div class="detail-value mt-1 font-monospace small" id="detailMaconomyInstance"></div></div>
+                            <div class="col-sm-6"><div class="detail-label">Paycor Planner ID</div><div class="detail-value mt-1 font-monospace small" id="detailPlannerId"></div></div>
+                            <div class="col-sm-3"><div class="detail-label">Journal Lines</div><div class="detail-value mt-1 fw-semibold" id="detailLinesCount"></div></div>
+                            <div class="col-sm-3"><div class="detail-label">Raw Records</div><div class="detail-value mt-1" id="detailRawRecords"></div></div>
+                        </div>
+                    </section>
                 </div>
-            </section>
-            <section class="modal-section">
-                <h3 class="h6 fw-bold mb-3">Paycor & Maconomy Mapping</h3>
-                <div class="row g-3">
-                    <div class="col-sm-6"><div class="detail-label">Paycor Planner ID</div><div class="detail-value mt-1 font-monospace small" id="detailPlannerId"></div></div>
-                    <div class="col-sm-6"><div class="detail-label">Account Number</div><div class="detail-value mt-1 fw-semibold" id="detailAccountNumber"></div></div>
-                    <div class="col-sm-4"><div class="detail-label">Entity Code</div><div class="detail-value mt-1" id="detailEntityCode"></div></div>
-                    <div class="col-sm-4"><div class="detail-label">Lines Count</div><div class="detail-value mt-1" id="detailLinesCount"></div></div>
-                    <div class="col-sm-4"><div class="detail-label">Paycor Run Type</div><div class="detail-value mt-1" id="detailRunType"></div></div>
-                    <div class="col-sm-6"><div class="detail-label">Maconomy Journal #</div><div class="detail-value mt-1 font-monospace fw-bold text-primary" id="detailMaconomyJournal"></div></div>
-                    <div class="col-sm-6"><div class="detail-label">Maconomy Instance ID</div><div class="detail-value mt-1 font-monospace small" id="detailMaconomyInstance"></div></div>
+                <div class="tab-pane fade" id="tab-journal-lines" role="tabpanel" aria-labelledby="tab-journal-lines-btn">
+                    <div class="journal-lines-scroll" data-tab-scroll="lines">
+                        <table class="table table-sm table-hover align-middle mb-0">
+                            <thead>
+                                <tr>
+                                    <th>Account #</th>
+                                    <th>Entity</th>
+                                    <th>Work Location</th>
+                                    <th>Stakeholder</th>
+                                    <th class="text-end">Raw Records</th>
+                                    <th>Status</th>
+                                </tr>
+                            </thead>
+                            <tbody id="tabBody-lines"></tbody>
+                        </table>
+                        <div id="tabLoader-lines" class="text-center py-3 text-secondary small d-none">
+                            <span class="spinner-border spinner-border-sm me-2" aria-hidden="true"></span>Loading journal lines...
+                        </div>
+                        <div id="tabEmpty-lines" class="text-center py-4 text-secondary small d-none">
+                            No lines found for this journal.
+                        </div>
+                    </div>
                 </div>
-            </section>
-            <section class="modal-section">
-                <h3 class="h6 fw-bold mb-3">Integration result</h3>
-                <div class="detail-message" id="detailMessage"></div>
-            </section>
+                <div class="tab-pane fade" id="tab-journal-skipped" role="tabpanel" aria-labelledby="tab-journal-skipped-btn">
+                    <div class="journal-lines-scroll" data-tab-scroll="skipped">
+                        <table class="table table-sm table-hover align-middle mb-0">
+                            <thead>
+                                <tr>
+                                    <th>Time (UTC)</th>
+                                    <th>Account #</th>
+                                    <th>Reason</th>
+                                    <th>Status</th>
+                                </tr>
+                            </thead>
+                            <tbody id="tabBody-skipped"></tbody>
+                        </table>
+                        <div id="tabLoader-skipped" class="text-center py-3 text-secondary small d-none">
+                            <span class="spinner-border spinner-border-sm me-2" aria-hidden="true"></span>Loading skipped records...
+                        </div>
+                        <div id="tabEmpty-skipped" class="text-center py-4 text-secondary small d-none">
+                            No skipped records found.
+                        </div>
+                    </div>
+                </div>
+                <div class="tab-pane fade" id="tab-journal-failed" role="tabpanel" aria-labelledby="tab-journal-failed-btn">
+                    <div class="journal-lines-scroll" data-tab-scroll="failed">
+                        <table class="table table-sm table-hover align-middle mb-0">
+                            <thead>
+                                <tr>
+                                    <th>Time (UTC)</th>
+                                    <th>Account #</th>
+                                    <th>Error</th>
+                                    <th>Status</th>
+                                </tr>
+                            </thead>
+                            <tbody id="tabBody-failed"></tbody>
+                        </table>
+                        <div id="tabLoader-failed" class="text-center py-3 text-secondary small d-none">
+                            <span class="spinner-border spinner-border-sm me-2" aria-hidden="true"></span>Loading failed records...
+                        </div>
+                        <div id="tabEmpty-failed" class="text-center py-4 text-secondary small d-none">
+                            No failed records found.
+                        </div>
+                    </div>
+                </div>
+            </div>
         </div>
         <div class="modal-footer"><button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Close</button></div>
     </div></div>
@@ -310,19 +385,122 @@
             language: { emptyTable: 'No Paycor payroll journal activity has been logged yet.', search: '' }
         });
         $('[data-dashboard-tooltip]').each(function () { new bootstrap.Tooltip(this); });
+        let activeJournalNumber = null;
+        let activeJournalDate = null;
+        const tabLimit = 50;
+        const tabState = {
+            lines: { offset: 0, hasMore: false, loading: false, loaded: false },
+            skipped: { offset: 0, hasMore: false, loading: false, loaded: false },
+            failed: { offset: 0, hasMore: false, loading: false, loaded: false },
+        };
+
+        async function loadJournalTab(tabName, reset = false) {
+            const state = tabState[tabName];
+            if (!activeJournalNumber || !state || state.loading) return;
+            if (!reset && !state.hasMore) return;
+
+            state.loading = true;
+            if (reset) {
+                state.offset = 0;
+                $(`#tabBody-${tabName}`).empty();
+                $(`#tabEmpty-${tabName}`).addClass('d-none');
+            }
+            $(`#tabLoader-${tabName}`).removeClass('d-none');
+
+            try {
+                const url = `/integrations/{{ integration.id }}/payroll-journals/${encodeURIComponent(activeJournalNumber)}/lines?tab=${encodeURIComponent(tabName)}&offset=${state.offset}&limit=${tabLimit}`;
+                const resp = await fetch(url, { headers: { 'Accept': 'application/json' } });
+                if (!resp.ok) throw new Error('Failed to load data');
+                const data = await resp.json();
+
+                if (data.counts) {
+                    $('#detailLinesBadge').text(data.counts.lines ?? 0);
+                    $('#detailSkippedBadge').text(data.counts.skipped ?? 0);
+                    $('#detailFailedBadge').text(data.counts.failed ?? 0);
+                }
+
+                const rows = data.items || [];
+                if (reset && rows.length === 0) {
+                    $(`#tabEmpty-${tabName}`).removeClass('d-none');
+                } else {
+                    const tbody = $(`#tabBody-${tabName}`);
+                    rows.forEach(function (item) {
+                        const tr = $('<tr></tr>');
+                        if (tabName === 'lines') {
+                            tr.append($('<td class="fw-semibold font-monospace"></td>').text(item.account_number));
+                            tr.append($('<td></td>').text(item.entity_code));
+                            tr.append($('<td></td>').text(item.work_location));
+                            tr.append($('<td class="font-monospace"></td>').text(item.stakeholder_code || '—'));
+                            tr.append($('<td class="text-end"></td>').text(item.lines_count));
+                            tr.append($('<td><span class="badge text-bg-success">Successful</span></td>'));
+                        } else if (tabName === 'skipped') {
+                            tr.append($('<td class="text-nowrap small"></td>').text(item.created_on_utc));
+                            tr.append($('<td class="fw-semibold font-monospace"></td>').text(item.account_number));
+                            tr.append($('<td class="small"></td>').text(item.message));
+                            tr.append($('<td><span class="badge text-bg-warning">Skipped</span></td>'));
+                        } else {
+                            tr.append($('<td class="text-nowrap small"></td>').text(item.created_on_utc));
+                            tr.append($('<td class="fw-semibold font-monospace"></td>').text(item.account_number));
+                            tr.append($('<td class="small"></td>').text(item.message));
+                            tr.append($('<td><span class="badge text-bg-danger">Failed</span></td>'));
+                        }
+                        tbody.append(tr);
+                    });
+                }
+                state.offset += rows.length;
+                state.hasMore = Boolean(data.has_more);
+                state.loaded = true;
+            } catch (err) {
+                if (reset) {
+                    $(`#tabEmpty-${tabName}`).text('Could not load records.').removeClass('d-none');
+                }
+            } finally {
+                state.loading = false;
+                $(`#tabLoader-${tabName}`).addClass('d-none');
+            }
+        }
+
         $('#payrollActivityTable').on('click', '.view-payroll-detail', function () {
             const button = $(this);
+            activeJournalNumber = button.attr('data-maconomy-journal');
+            activeJournalDate = button.attr('data-created-date') || null;
+            ['lines', 'skipped', 'failed'].forEach(function (t) {
+                tabState[t] = { offset: 0, hasMore: false, loading: false, loaded: false };
+                $(`#tabBody-${t}`).empty();
+                $(`#tabEmpty-${t}`).addClass('d-none');
+            });
+            $('#detailLinesBadge').text(button.attr('data-lines-count') || '0');
+            $('#detailSkippedBadge').text('0');
+            $('#detailFailedBadge').text('0');
+
+            // Reset to Details tab on open
+            const overviewTab = new bootstrap.Tab(document.getElementById('tab-journal-overview-btn'));
+            overviewTab.show();
+
             $('#detailCreated').text(button.attr('data-created'));
-            $('#detailAction').text(button.attr('data-action'));
             $('#detailStatus').text(button.attr('data-status'));
             $('#detailPlannerId').text(button.attr('data-planner-id'));
-            $('#detailAccountNumber').text(button.attr('data-account-number'));
-            $('#detailEntityCode').text(button.attr('data-entity-code'));
             $('#detailLinesCount').text(button.attr('data-lines-count'));
-            $('#detailRunType').text(button.attr('data-run-type'));
-            $('#detailMaconomyJournal').text(button.attr('data-maconomy-journal'));
+            $('#detailRawRecords').text(button.attr('data-raw-records'));
+            $('#detailMaconomyJournal').text(activeJournalNumber);
             $('#detailMaconomyInstance').text(button.attr('data-maconomy-instance'));
-            $('#detailMessage').text(button.attr('data-message'));
+        });
+
+        $('#tab-journal-lines-btn').on('shown.bs.tab', function () {
+            if (!tabState.lines.loaded) loadJournalTab('lines', true);
+        });
+        $('#tab-journal-skipped-btn').on('shown.bs.tab', function () {
+            if (!tabState.skipped.loaded) loadJournalTab('skipped', true);
+        });
+        $('#tab-journal-failed-btn').on('shown.bs.tab', function () {
+            if (!tabState.failed.loaded) loadJournalTab('failed', true);
+        });
+
+        $('.journal-lines-scroll').on('scroll', function () {
+            const tabName = $(this).attr('data-tab-scroll');
+            if (this.scrollTop + this.clientHeight >= this.scrollHeight - 40) {
+                loadJournalTab(tabName, false);
+            }
         });
         $('#changeIntegrationStatusButton, #openPayrollRetryButton').on('click', function () {
             bootstrap.Tooltip.getInstance(this)?.hide();

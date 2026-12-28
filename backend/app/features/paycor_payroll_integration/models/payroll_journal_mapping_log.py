@@ -34,9 +34,12 @@ class PaycorPayrollJournalMappingLog(Base):
         UniqueConstraint(
             "paycor_legal_entity_id",
             "paycor_planner_id",
+            "maconomy_journal_number",
             "account_number",
             "entity_code",
-            name="uq_paycor_payroll_mapping_entity_planner_account_entity",
+            "work_location",
+            "stakeholder_code",
+            name="uq_paycor_payroll_mapping_entity_planner_jrn_acct_ent_wl_stkh",
         ),
     )
 
@@ -61,6 +64,22 @@ class PaycorPayrollJournalMappingLog(Base):
     )
 
     entity_code: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+    work_location: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+    stakeholder_code: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+    status: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+    message: Mapped[str | None] = mapped_column(
         Text,
         nullable=True,
     )
