@@ -42,9 +42,10 @@ from app.features.sap_concur_engagements_and_tasks_integration.models.integratio
     SAPConcurEngagementTaskIntegrationLog,
 )
 from app.features.sap_concur_engagements_and_tasks_integration.services.integration_log_service import (
-    RUN_EMPTY_MESSAGE,
-    RUN_FETCH_FAILURE_MESSAGE,
     RUN_LEVEL_CODE,
+    engagement_task_result,
+    engagement_task_status,
+    run_level_result,
 )
 from app.features.sap_concur_integration.constants import (
     IntegrationAction as ExpenseReportAction,
@@ -2804,32 +2805,10 @@ def _group_expense_report_executions(
 
 
 def _engagement_task_status(statuses: set[EngagementTaskIntegrationStatus]) -> str:
-    succeeded = EngagementTaskIntegrationStatus.SUCCESS in statuses
-    if EngagementTaskIntegrationStatus.FAILED in statuses:
-        return "PARTIAL_SUCCESS" if succeeded else "FAILED"
-    return "SUCCESS" if succeeded else "SKIPPED"
-
-
-def _engagement_task_result(log: SAPConcurEngagementTaskIntegrationLog) -> str:
-    if log.status == EngagementTaskIntegrationStatus.SUCCESS:
-        return "Created in SAP Concur."
-    if log.status == EngagementTaskIntegrationStatus.SKIPPED:
-        return "Already synced."
-
-    message = log.message or ""
-    if message.startswith("Failed to authenticate with Maconomy:"):
-        return "Unable to authenticate with Maconomy."
-    if message.startswith("Failed to fetch engagement from Maconomy:"):
-        return "Unable to retrieve the engagement from Maconomy."
-    if message.startswith("Failed to fetch tasks from Maconomy:"):
-        return "Unable to retrieve tasks from Maconomy."
-    if message.endswith(" not found in Maconomy"):
-        return "Engagement not found in Maconomy."
-    if message.startswith("No approved tasks found for engagement "):
-        return "No approved tasks found."
-    if message.startswith("Retry processing failed:"):
-        return "Retry processing failed."
-    return "Creation in SAP Concur failed."
+    return engagement_task_status(
+        succeeded=EngagementTaskIntegrationStatus.SUCCESS in statuses,
+        failed=EngagementTaskIntegrationStatus.FAILED in statuses,
+    )
 
 
 @dataclass(frozen=True)
@@ -2896,18 +2875,14 @@ def _group_engagement_task_logs(
         execution.statuses.add(log.status)
 
         if log.maconomy_jobnumber == log.maconomy_tasknumber == RUN_LEVEL_CODE:
-            execution.message = (
-                RUN_EMPTY_MESSAGE
-                if log.status == EngagementTaskIntegrationStatus.SKIPPED
-                else RUN_FETCH_FAILURE_MESSAGE
-            )
+            execution.message = run_level_result(log.status)
             continue
 
         engagement = execution.engagements.setdefault(
             log.maconomy_jobnumber, _EngagementOutcome()
         )
         engagement.statuses.add(log.status)
-        result = _engagement_task_result(log)
+        result = engagement_task_result(log)
         if log.maconomy_tasknumber:
             engagement.tasks.append(
                 _TaskOutcome(log.maconomy_tasknumber, log.status.value, result)

@@ -44,6 +44,9 @@ from app.features.sap_concur_engagements_and_tasks_integration.models.integratio
     EngagementTaskIntegrationAction,
     EngagementTaskIntegrationStatus,
 )
+from app.features.sap_concur_engagements_and_tasks_integration.routers.engagement_task_records import (
+    router as engagement_task_records_router,
+)
 from app.features.sap_concur_engagements_and_tasks_integration.schemas.sap_concur_engagements_and_tasks import (
     RetryEngagementTaskSyncRequest,
 )
@@ -65,15 +68,14 @@ from app.features.sap_concur_engagements_and_tasks_integration.services.sap_conc
 router = APIRouter(
     prefix="/sap-concur-engagements-and-tasks",
     tags=["sap-concur-engagements-and-tasks-integration"],
-    dependencies=[
-        Depends(require_api_key),
-        Depends(
-            require_active_integration_service(
-                IntegrationServiceIdentifier
-                .MACONOMY_SAP_CONCUR_ENGAGEMENTS_AND_TASKS_SYNC
-            )
-        ),
-    ],
+    dependencies=[Depends(require_api_key)],
+)
+router.include_router(engagement_task_records_router)
+
+_require_engagement_task_sync_active = Depends(
+    require_active_integration_service(
+        IntegrationServiceIdentifier.MACONOMY_SAP_CONCUR_ENGAGEMENTS_AND_TASKS_SYNC
+    )
 )
 
 DatabaseSession = Annotated[AsyncSession, Depends(get_db)]
@@ -147,6 +149,7 @@ def _failure_reason(error: dict[str, Any]) -> str:
 @router.post(
     "/sync-engagements-and-tasks",
     response_model=dict[str, Any],
+    dependencies=[_require_engagement_task_sync_active],
 )
 async def sync_engagements_and_tasks(
     request: Request,
@@ -426,7 +429,11 @@ async def sync_engagements_and_tasks(
     return result
 
 
-@router.post("/retry-engagement-sync", response_model=dict[str, Any])
+@router.post(
+    "/retry-engagement-sync",
+    response_model=dict[str, Any],
+    dependencies=[_require_engagement_task_sync_active],
+)
 async def retry_engagement_sync(
     http_request: Request,
     session: DatabaseSession,

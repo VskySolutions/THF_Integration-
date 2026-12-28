@@ -1,3 +1,7 @@
+from typing import Literal
+
+EngagementTaskOutcomeStatus = Literal["SUCCESS", "FAILED", "SKIPPED", "PARTIAL_SUCCESS"]
+
 JOBS_FILTER_FIELDS = [
     "basecurrency",
     "closed",
